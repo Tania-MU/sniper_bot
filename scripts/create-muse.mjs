@@ -95,7 +95,7 @@ const SELECTORS = {
     'input[name*="dob" i]',
     'input[autocomplete="bday"]',
     'input[placeholder*="MM/DD/YYYY" i]',
-    'input[placeholder*="YYYY" i]',
+    'input[placeholder*="MM / DD / YYYY" i]',
     'input[placeholder*="birth" i]',
     'input[aria-label*="birth" i]',
   ],
@@ -119,18 +119,21 @@ const SELECTORS = {
     'input[aria-label*="month" i]',
     'input[autocomplete="bday-month"]',
     'input[placeholder="MM" i]',
+    'input[placeholder*="month" i]',
   ],
   dobDayInput: [
     'input[name*="day" i]',
     'input[aria-label*="day" i]',
     'input[autocomplete="bday-day"]',
     'input[placeholder="DD" i]',
+    'input[placeholder*="day" i]',
   ],
   dobYearInput: [
     'input[name*="year" i]',
     'input[aria-label*="year" i]',
     'input[autocomplete="bday-year"]',
     'input[placeholder="YYYY" i]',
+    'input[placeholder*="year" i]',
   ],
   // CAPTCHA / anti-bot gate (stop & report — never bypass)
   captchaIndicators: [
@@ -238,15 +241,66 @@ async function selectBestOption(locator, candidates) {
   return false;
 }
 
+async function selectComboboxOption(page, comboboxLocator, candidateTexts) {
+  try {
+    await comboboxLocator.click({ timeout: 2000 });
+    await page.waitForTimeout(300);
+    for (const label of candidateTexts) {
+      const exactOption = page
+        .locator('[role="option"]')
+        .filter({ hasText: new RegExp(`^${label}$`, "i") })
+        .first();
+      if (await exactOption.isVisible({ timeout: 400 }).catch(() => false)) {
+        await exactOption.click();
+        return true;
+      }
+    }
+    // Close dropdown if nothing matched
+    await page.keyboard.press("Escape").catch(() => {});
+  } catch {
+    // Ignore and continue
+  }
+  return false;
+}
+
+/**
+ * Logs only non-PII form control metadata (tag/type/name/placeholder/role) for debugging.
+ */
+async function describeVisibleFormControls(page) {
+  try {
+    return await page.evaluate(() => {
+      const els = Array.from(
+        document.querySelectorAll('input, select, button[role="combobox"], button[type="submit"]')
+      );
+      return els
+        .filter((el) => el.offsetParent !== null)
+        .slice(0, 12)
+        .map((el) => ({
+          tag: el.tagName.toLowerCase(),
+          type: el.getAttribute("type"),
+          name: el.getAttribute("name"),
+          placeholder: el.getAttribute("placeholder"),
+          role: el.getAttribute("role"),
+          ariaLabel: el.getAttribute("aria-label"),
+          disabled: el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true",
+          dataPelClick: el.getAttribute("data-pel-click"),
+        }));
+    });
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Auto-fills any visible Name and Birth Date (22+) fields on the current page.
+ * Supports native inputs, split MM/DD/YYYY inputs, native <select>, and Radix/shadcn comboboxes.
  * Returns true if at least one field was filled.
  */
 async function fillProfileDetailsIfPresent(page, profile) {
   let filled = false;
 
-  const firstField = await findFirstVisible(page, SELECTORS.firstNameInput, 600);
-  const lastField = await findFirstVisible(page, SELECTORS.lastNameInput, 600);
+  const firstField = await findFirstVisible(page, SELECTORS.firstNameInput, 500);
+  const lastField = await findFirstVisible(page, SELECTORS.lastNameInput, 500);
   if (firstField) {
     await firstField.fill(profile.firstName);
     filled = true;
@@ -256,28 +310,31 @@ async function fillProfileDetailsIfPresent(page, profile) {
     filled = true;
   }
   if (!firstField && !lastField) {
-    const fullField = await findFirstVisible(page, SELECTORS.fullNameInput, 600);
+    const fullField = await findFirstVisible(page, SELECTORS.fullNameInput, 500);
     if (fullField) {
       await fullField.fill(profile.fullName);
       filled = true;
     }
   }
 
-  // Birth date: try <input type="date">, then single text DOB, then split Month/Day/Year controls.
-  const dateInput = await findFirstVisible(page, SELECTORS.dobDateInput, 600);
+  // Birth date priority:
+  // 1. Native <input type="date">
+  // 2. Separate Month / Day / Year <select> or <input> fields (checked BEFORE single text DOB!)
+  // 3. Radix / shadcn [role="combobox"] dropdowns for Month / Day / Year
+  // 4. Single text DOB input (typed with pressSequentially for React masked inputs)
+  const dateInput = await findFirstVisible(page, SELECTORS.dobDateInput, 500);
   if (dateInput) {
     await dateInput.fill(profile.iso);
     filled = true;
   } else {
-    const textDob = await findFirstVisible(page, SELECTORS.dobTextInput, 600);
-    if (textDob) {
-      await textDob.fill(profile.us);
-      filled = true;
-    } else {
-      const monthSelect = await findFirstVisible(page, SELECTORS.dobMonthSelect, 500);
-      const daySelect = await findFirstVisible(page, SELECTORS.dobDaySelect, 500);
-      const yearSelect = await findFirstVisible(page, SELECTORS.dobYearSelect, 500);
+    const monthSelect = await findFirstVisible(page, SELECTORS.dobMonthSelect, 400);
+    const daySelect = await findFirstVisible(page, SELECTORS.dobDaySelect, 400);
+    const yearSelect = await findFirstVisible(page, SELECTORS.dobYearSelect, 400);
+    const monthInput = !monthSelect ? await findFirstVisible(page, SELECTORS.dobMonthInput, 400) : null;
+    const dayInput = !daySelect ? await findFirstVisible(page, SELECTORS.dobDayInput, 400) : null;
+    const yearInput = !yearSelect ? await findFirstVisible(page, SELECTORS.dobYearInput, 400) : null;
 
+    if (monthSelect || daySelect || yearSelect || monthInput || dayInput || yearInput) {
       if (monthSelect) {
         const ok = await selectBestOption(monthSelect, [
           { value: profile.monthPadded },
@@ -302,26 +359,87 @@ async function fillProfileDetailsIfPresent(page, profile) {
         ]);
         if (ok) filled = true;
       }
-
-      const monthInput = !monthSelect ? await findFirstVisible(page, SELECTORS.dobMonthInput, 400) : null;
-      const dayInput = !daySelect ? await findFirstVisible(page, SELECTORS.dobDayInput, 400) : null;
-      const yearInput = !yearSelect ? await findFirstVisible(page, SELECTORS.dobYearInput, 400) : null;
       if (monthInput) {
+        await monthInput.click();
         await monthInput.fill(profile.monthPadded);
         filled = true;
       }
       if (dayInput) {
+        await dayInput.click();
         await dayInput.fill(profile.dayPadded);
         filled = true;
       }
       if (yearInput) {
+        await yearInput.click();
         await yearInput.fill(profile.year);
         filled = true;
+      }
+    } else {
+      // Check Radix / shadcn custom comboboxes (e.g. Month / Day / Year buttons)
+      const comboboxes = page.locator('button[role="combobox"]');
+      const comboCount = await comboboxes.count().catch(() => 0);
+      if (comboCount > 0) {
+        for (let i = 0; i < Math.min(comboCount, 4); i++) {
+          const cb = comboboxes.nth(i);
+          if (!(await cb.isVisible().catch(() => false))) continue;
+          const label = ((await cb.innerText().catch(() => "")) + " " + (await cb.getAttribute("aria-label").catch(() => ""))).toLowerCase();
+          if (label.includes("month")) {
+            if (await selectComboboxOption(page, cb, [profile.monthName, profile.monthName.slice(0, 3), profile.monthPadded, profile.month])) {
+              filled = true;
+            }
+          } else if (label.includes("day")) {
+            if (await selectComboboxOption(page, cb, [profile.day, profile.dayPadded])) {
+              filled = true;
+            }
+          } else if (label.includes("year")) {
+            if (await selectComboboxOption(page, cb, [profile.year])) {
+              filled = true;
+            }
+          }
+        }
+      }
+
+      if (!filled) {
+        const textDob = await findFirstVisible(page, SELECTORS.dobTextInput, 500);
+        if (textDob) {
+          await textDob.click();
+          await textDob.fill("");
+          await textDob.pressSequentially(profile.us, { delay: 35 });
+          filled = true;
+        }
       }
     }
   }
 
+  // Also check any unchecked Terms/Age checkbox on the onboarding step
+  const checkbox = page.locator('input[type="checkbox"], button[role="checkbox"]').first();
+  if (await checkbox.isVisible({ timeout: 300 }).catch(() => false)) {
+    const isChecked =
+      (await checkbox.getAttribute("aria-checked").catch(() => null)) === "true" ||
+      (await checkbox.isChecked().catch(() => false));
+    if (!isChecked) {
+      await checkbox.click().catch(() => {});
+      filled = true;
+    }
+  }
+
   return filled;
+}
+
+async function clickSubmitWhenEnabled(page, timeoutMs = 8_000) {
+  const submitBtn = await findFirstVisible(page, SELECTORS.submitContactButton, 3_000);
+  if (!submitBtn) {
+    return { clicked: false, reason: "submit button not found" };
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await submitBtn.isEnabled().catch(() => false)) {
+      await submitBtn.click({ timeout: 5_000 });
+      return { clicked: true, reason: null };
+    }
+    await page.waitForTimeout(400);
+  }
+  return { clicked: false, reason: "submit button remained disabled after filling fields" };
 }
 
 /**
@@ -677,13 +795,25 @@ async function main() {
     console.log("Submitted OTP; checking final signup outcome...");
     await page.waitForTimeout(2_500);
 
-    // If a post-OTP Name / DOB onboarding step appeared, fill random 22+ profile and submit
-    if (await fillProfileDetailsIfPresent(page, profile)) {
-      console.log("Filled post-OTP random name and 22+ birth date; continuing...");
-      const continueBtn = await findFirstVisible(page, SELECTORS.submitContactButton, 3_000);
-      if (continueBtn) {
-        await continueBtn.click();
+    // Handle up to 3 post-OTP onboarding steps (e.g. Birthday -> Name -> Finish)
+    for (let step = 1; step <= 3; step++) {
+      const midState = await detectPageState(page);
+      if (["success", "waitlist", "age_verification", "region_blocked", "captcha", "already_exists"].includes(midState)) {
+        break;
       }
+      const didFill = await fillProfileDetailsIfPresent(page, profile);
+      if (!didFill) {
+        break;
+      }
+      console.log(`Filled post-OTP onboarding step ${step} (random name / 22+ DOB); continuing...`);
+      const clickRes = await clickSubmitWhenEnabled(page, 8_000);
+      if (!clickRes.clicked) {
+        const controls = await describeVisibleFormControls(page);
+        console.log("Visible form controls (non-PII):", JSON.stringify(controls));
+        finalMessage = `❌ Failed (onboarding step ${step}): ${clickRes.reason} at ${await safePageLocation(page)}. Check Actions logs for exact field metadata.`;
+        return;
+      }
+      await page.waitForTimeout(2_500);
     }
 
     const finalState = await waitForPageState(
