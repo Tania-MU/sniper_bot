@@ -80,7 +80,7 @@ jobs:
           if [ -n "${CHAT_ID}" ] && [ -n "${TELEGRAM_BOT_TOKEN}" ]; then
             curl -fsSL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
               -H "Content-Type: application/json" \
-              -d "{\"chat_id\":\"${CHAT_ID}\",\"text\":\"❌ Failed (GitHub Actions): Workflow run #${GITHUB_RUN_NUMBER} failed before completing signup. Check GitHub Actions logs for details.\"}" || true
+              -d "{\"chat_id\":\"${CHAT_ID}\",\"text\":\"❌ Failed (GitHub Actions): Workflow run #${GITHUB_RUN_NUMBER} failed before completing signup. Check GitHub Actions logs for details.\"}" >/dev/null || true
           fi
           if [ -n "${CHAT_ID}" ] && [ -n "${UPSTASH_REDIS_REST_URL}" ] && [ -n "${UPSTASH_REDIS_REST_TOKEN}" ]; then
             curl -fsSL -X POST "${UPSTASH_REDIS_REST_URL}" \
