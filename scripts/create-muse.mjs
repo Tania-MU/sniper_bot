@@ -11,6 +11,7 @@
  */
 
 import crypto from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
 import {
   OTP_TTL_SECONDS,
@@ -724,8 +725,8 @@ async function main() {
   }
 }
 
-// Run only when executed directly (allows importing parseProxyUrl in unit tests).
-if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, "/")}`) {
+// Run only when executed directly (allows importing helpers in unit tests).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
     console.error("Fatal error:", err instanceof Error ? err.message : "unknown");
     process.exit(1);
