@@ -38,6 +38,7 @@ const SELECTORS = {
     'button:has-text("Get started")',
   ],
   contactInput: [
+    'input[placeholder="Mobile number or email"]',
     'input[type="email"]',
     'input[type="tel"]',
     'input[name="email"]',
@@ -46,24 +47,32 @@ const SELECTORS = {
     'input[placeholder*="email" i]',
     'input[placeholder*="phone" i]',
   ],
+  // Submit button for contact / onboarding steps
   submitContactButton: [
+    'button[data-pel-click="login_contact_continue_click"]',
+    'button[data-pel-click="login_birthday_continue_click"]',
     'button[type="submit"]',
+    'button:has-text("Confirm")',
     'button:has-text("Continue")',
     'button:has-text("Next")',
     'button:has-text("Send code")',
     'button:has-text("Sign up")',
   ],
+  // OTP / verification code input
   otpInput: [
     'input[autocomplete="one-time-code"]',
+    'input[data-input-otp="true"]',
     'input[name="code"]',
     'input[name="otp"]',
     'input[placeholder*="code" i]',
     'input[aria-label*="code" i]',
   ],
+  // Submit button for OTP step
   submitOtpButton: [
+    'button[data-pel-click="login_otp_confirm_click"]',
     'button[type="submit"]',
-    'button:has-text("Verify")',
     'button:has-text("Confirm")',
+    'button:has-text("Verify")',
     'button:has-text("Continue")',
   ],
   // Optional Name & Birth Date fields (auto-filled with random 22+ profile when shown)
@@ -149,6 +158,7 @@ const SELECTORS = {
   ],
   // Region / IP restriction
   regionBlockIndicators: [
+    "text=/isn.?t available in your (country|region)/i",
     "text=/not available in your (country|region)/i",
     "text=/region not supported/i",
     "text=/unavailable in your location/i",
@@ -156,9 +166,10 @@ const SELECTORS = {
   ],
   // Waitlist gate
   waitlistIndicators: [
-    "text=/waitlist/i",
-    "text=/you're on the list/i",
+    'button[data-pel-click="onboarding_join_waitlist_click"]',
     "text=/join the waitlist/i",
+    "text=/you're on the list/i",
+    "text=/waitlist/i",
   ],
   // Account already exists
   alreadyExistsIndicators: [
@@ -168,13 +179,13 @@ const SELECTORS = {
   successIndicators: [
     "text=/welcome to muse/i",
     "text=/account created/i",
-    "text=/finish setting up/i",
+    "text=/meet your muse/i",
+    "text=/start chatting/i",
     '[data-testid="dashboard"]',
   ],
-  // Generic inline error indicators (e.g. invalid OTP or rate limit)
+  // Generic inline error indicators (do NOT include bare [role="alert"] since Muse has an empty live region)
   errorIndicators: [
-    '[role="alert"]',
-    "text=/invalid code|incorrect code|code expired/i",
+    "text=/invalid code|incorrect code|code expired|wrong code/i",
     "text=/too many attempts|try again later|something went wrong/i",
   ],
 };
@@ -243,15 +254,14 @@ async function selectBestOption(locator, candidates) {
 
 async function selectComboboxOption(page, comboboxLocator, candidateTexts) {
   try {
-    await comboboxLocator.click({ timeout: 2000 });
-    await page.waitForTimeout(300);
+    await comboboxLocator.click({ timeout: 3000 });
+    await page.locator('[role="listbox"]').first().waitFor({ state: "visible", timeout: 3000 }).catch(() => {});
     for (const label of candidateTexts) {
-      const exactOption = page
-        .locator('[role="option"]')
-        .filter({ hasText: new RegExp(`^${label}$`, "i") })
-        .first();
-      if (await exactOption.isVisible({ timeout: 400 }).catch(() => false)) {
-        await exactOption.click();
+      const exactOption = page.getByRole("option", { name: String(label), exact: true }).first();
+      if ((await exactOption.count()) > 0) {
+        await exactOption.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+        await exactOption.click({ timeout: 3000 });
+        await page.waitForTimeout(200);
         return true;
       }
     }
@@ -507,15 +517,27 @@ async function findFirstVisible(page, selectorList, timeoutMs = 1500) {
 
 async function extractErrorDetail(page, secretsToRedact = []) {
   const errLocator = await findFirstVisible(page, SELECTORS.errorIndicators, 600);
-  if (!errLocator) {
-    return null;
+  if (errLocator) {
+    try {
+      const text = (await errLocator.innerText({ timeout: 1000 })).trim();
+      if (text) return sanitizeReason(text, secretsToRedact);
+    } catch {
+      // fall through
+    }
   }
+  // Check non-empty [role="alert"] text (Muse keeps an empty live-region alert in DOM)
   try {
-    const text = await errLocator.innerText({ timeout: 1000 });
-    return sanitizeReason(text, secretsToRedact);
+    const alertText = await page.evaluate(() => {
+      const alerts = Array.from(document.querySelectorAll('[role="alert"]'));
+      return alerts.map((a) => (a.innerText || "").trim()).filter(Boolean).join(" | ");
+    });
+    if (alertText) {
+      return sanitizeReason(alertText, secretsToRedact);
+    }
   } catch {
-    return null;
+    // ignore
   }
+  return null;
 }
 
 async function detectPageState(page) {
@@ -537,10 +559,19 @@ async function detectPageState(page) {
   if (await findFirstVisible(page, SELECTORS.otpInput, 400)) {
     return "otp_required";
   }
+  // Check for "Finish creating your account" (Name + Birthday form)
+  if (await findFirstVisible(page, ['button[data-pel-click="login_birthday_continue_click"]', 'div[data-testid="native-auth-name-fields"]'], 400)) {
+    return "profile_required";
+  }
   if (await findFirstVisible(page, SELECTORS.successIndicators, 400)) {
     return "success";
   }
   if (await findFirstVisible(page, SELECTORS.errorIndicators, 400)) {
+    return "error";
+  }
+  // Check non-empty alert text
+  const alertDetail = await extractErrorDetail(page);
+  if (alertDetail) {
     return "error";
   }
   return "unknown";
@@ -714,18 +745,11 @@ async function main() {
     console.log("Submitted contact; awaiting response state...");
     await page.waitForTimeout(2_000);
 
-    // If a separate Name / DOB step appeared after contact submit, fill and continue
-    if (await fillProfileDetailsIfPresent(page, profile)) {
-      console.log("Filled random name and 22+ birth date step; continuing...");
-      const nextBtn = await findFirstVisible(page, SELECTORS.submitContactButton, 3_000);
-      if (nextBtn) {
-        await nextBtn.click();
-      }
-    }
-    const postSubmitState = await waitForPageState(
+    let postSubmitState = await waitForPageState(
       page,
       [
         "otp_required",
+        "profile_required",
         "captcha",
         "region_blocked",
         "age_verification",
@@ -736,6 +760,34 @@ async function main() {
       ],
       25_000
     );
+
+    // If Muse asks for Name + Birthday BEFORE OTP (e.g. already-verified email), fill it now
+    if (postSubmitState === "profile_required") {
+      console.log("Profile/birthday step appeared before OTP; filling random name and 22+ DOB...");
+      await fillProfileDetailsIfPresent(page, profile);
+      const clickRes = await clickSubmitWhenEnabled(page, 10_000);
+      if (!clickRes.clicked) {
+        const controls = await describeVisibleFormControls(page);
+        console.log("Visible form controls (non-PII):", JSON.stringify(controls));
+        finalMessage = `❌ Failed (profile step): ${clickRes.reason} at ${await safePageLocation(page)}.`;
+        return;
+      }
+      await page.waitForTimeout(3_000);
+      postSubmitState = await waitForPageState(
+        page,
+        [
+          "otp_required",
+          "captcha",
+          "region_blocked",
+          "age_verification",
+          "waitlist",
+          "already_exists",
+          "success",
+          "error",
+        ],
+        25_000
+      );
+    }
 
     if (postSubmitState !== "otp_required") {
       finalMessage = formatOutcomeMessage(postSubmitState, {
@@ -784,18 +836,46 @@ async function main() {
       return;
     }
 
-    await otpField.fill(otpResult.otp);
-    const submitOtpBtn = await findFirstVisible(page, SELECTORS.submitOtpButton, 3_000);
-    if (submitOtpBtn) {
-      await submitOtpBtn.click();
-    } else {
-      await otpField.press("Enter");
+    // Type OTP sequentially so React/shadcn input-otp handlers fire cleanly and enable Confirm
+    await otpField.click();
+    await otpField.fill("");
+    await otpField.pressSequentially(otpResult.otp, { delay: 60 });
+    await page.waitForTimeout(1_000);
+
+    // Click Confirm only if the OTP form didn't already auto-submit
+    const otpStillVisible = await findFirstVisible(page, SELECTORS.otpInput, 800);
+    if (otpStillVisible) {
+      const submitOtpBtn = await findFirstVisible(page, SELECTORS.submitOtpButton, 3_000);
+      if (submitOtpBtn) {
+        const deadline = Date.now() + 8_000;
+        let clicked = false;
+        while (Date.now() < deadline) {
+          if (!(await submitOtpBtn.isVisible().catch(() => false))) {
+            clicked = true;
+            break;
+          }
+          if (await submitOtpBtn.isEnabled().catch(() => false)) {
+            await submitOtpBtn.click({ timeout: 5_000 });
+            clicked = true;
+            break;
+          }
+          await page.waitForTimeout(400);
+        }
+        if (!clicked) {
+          const controls = await describeVisibleFormControls(page);
+          console.log("OTP form controls (non-PII):", JSON.stringify(controls));
+          finalMessage = `❌ Failed (OTP confirm): Confirm button remained disabled after entering OTP at ${await safePageLocation(page)}.`;
+          return;
+        }
+      } else {
+        await otpField.press("Enter");
+      }
     }
 
     console.log("Submitted OTP; checking final signup outcome...");
     await page.waitForTimeout(2_500);
 
-    // Handle up to 3 post-OTP onboarding steps (e.g. Birthday -> Name -> Finish)
+    // Handle up to 3 post-OTP onboarding steps (e.g. "Finish creating your account": First name + Last name + Birthday)
     for (let step = 1; step <= 3; step++) {
       const midState = await detectPageState(page);
       if (["success", "waitlist", "age_verification", "region_blocked", "captcha", "already_exists"].includes(midState)) {
@@ -806,14 +886,14 @@ async function main() {
         break;
       }
       console.log(`Filled post-OTP onboarding step ${step} (random name / 22+ DOB); continuing...`);
-      const clickRes = await clickSubmitWhenEnabled(page, 8_000);
+      const clickRes = await clickSubmitWhenEnabled(page, 10_000);
       if (!clickRes.clicked) {
         const controls = await describeVisibleFormControls(page);
         console.log("Visible form controls (non-PII):", JSON.stringify(controls));
         finalMessage = `❌ Failed (onboarding step ${step}): ${clickRes.reason} at ${await safePageLocation(page)}. Check Actions logs for exact field metadata.`;
         return;
       }
-      await page.waitForTimeout(2_500);
+      await page.waitForTimeout(3_000);
     }
 
     const finalState = await waitForPageState(
