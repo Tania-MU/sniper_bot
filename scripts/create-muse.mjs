@@ -541,6 +541,16 @@ async function extractErrorDetail(page, secretsToRedact = []) {
 }
 
 async function detectPageState(page) {
+  const currentUrl = page.url() || "";
+  if (/auth\.meta\.com\/checkpoints/i.test(currentUrl)) {
+    if (await findFirstVisible(page, SELECTORS.captchaIndicators, 400)) {
+      return "captcha";
+    }
+    if (await findFirstVisible(page, SELECTORS.ageVerificationIndicators, 400)) {
+      return "age_verification";
+    }
+    return "checkpoint";
+  }
   if (await findFirstVisible(page, SELECTORS.captchaIndicators, 400)) {
     return "captcha";
   }
@@ -629,7 +639,9 @@ function formatOutcomeMessage(state, { detail, location, phase }) {
     case "age_verification":
       return `🔞 Age Verification Stuck: Signup stopped at an age / date-of-birth verification step on Muse AI (${phase}).`;
     case "captcha":
-      return `🧩 CAPTCHA Blocked: Muse AI displayed a CAPTCHA / anti-bot verification gate (${phase}). Automated signup stopped cleanly.`;
+      return `🧩 CAPTCHA Blocked: Muse AI / Meta displayed a CAPTCHA / anti-bot verification gate (${phase}). Automated signup stopped cleanly.`;
+    case "checkpoint":
+      return `🛡️ Meta Security Checkpoint: Meta redirected signup to a security/identity checkpoint at ${location} (${phase}). This usually happens on GitHub Actions datacenter IPs—configure a US ISP/residential PROXY_URL in GitHub Secrets and try again.`;
     case "region_blocked":
       return `🌍 Region / IP Blocked: Muse AI blocked signup from this US runner (${phase}). Configure PROXY_URL with a US ISP/residential proxy and try again.`;
     case "already_exists":
@@ -878,7 +890,7 @@ async function main() {
     // Handle up to 3 post-OTP onboarding steps (e.g. "Finish creating your account": First name + Last name + Birthday)
     for (let step = 1; step <= 3; step++) {
       const midState = await detectPageState(page);
-      if (["success", "waitlist", "age_verification", "region_blocked", "captcha", "already_exists"].includes(midState)) {
+      if (["success", "waitlist", "age_verification", "region_blocked", "captcha", "checkpoint", "already_exists"].includes(midState)) {
         break;
       }
       const didFill = await fillProfileDetailsIfPresent(page, profile);
@@ -904,6 +916,7 @@ async function main() {
         "age_verification",
         "region_blocked",
         "captcha",
+        "checkpoint",
         "already_exists",
         "error",
       ],
