@@ -68,3 +68,23 @@ jobs:
           UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
         run: node scripts/create-muse.mjs
+
+      - name: Notify Telegram on workflow failure
+        if: failure()
+        env:
+          CHAT_ID: ${{ github.event.client_payload.chat_id || github.event.inputs.chat_id }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+        run: |
+          if [ -n "${CHAT_ID}" ] && [ -n "${TELEGRAM_BOT_TOKEN}" ]; then
+            curl -fsSL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              -H "Content-Type: application/json" \
+              -d "{\"chat_id\":\"${CHAT_ID}\",\"text\":\"❌ Failed (GitHub Actions): Workflow run #${GITHUB_RUN_NUMBER} failed before completing signup. Check GitHub Actions logs for details.\"}" || true
+          fi
+          if [ -n "${CHAT_ID}" ] && [ -n "${UPSTASH_REDIS_REST_URL}" ] && [ -n "${UPSTASH_REDIS_REST_TOKEN}" ]; then
+            curl -fsSL -X POST "${UPSTASH_REDIS_REST_URL}" \
+              -H "Authorization: Bearer ${UPSTASH_REDIS_REST_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "[\"DEL\",\"session:${CHAT_ID}\"]" >/dev/null || true
+          fi

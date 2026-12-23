@@ -5,7 +5,9 @@
  * - Reads email/phone and OTP exclusively from Upstash Redis using SESSION_ID + CHAT_ID.
  * - Never logs email, phone, OTP, Redis tokens, Telegram tokens, or proxy credentials.
  * - Scrubs OTP from Redis immediately after reading and deletes session:{chat_id} in finally{}.
- * - Detects CAPTCHA, region blocks, and waitlists and reports them cleanly without bypassing CAPTCHAs.
+ * - Detects and reports every outcome to Telegram:
+ *   success, waitlist, age_verification, captcha, region_blocked, already_exists,
+ *   invalid_otp/error, timeout, and unexpected failures with sanitized reason.
  */
 
 import { chromium } from "playwright";
@@ -27,14 +29,12 @@ const RUNNING_SESSION_TTL_SECONDS = 480; // 8 minutes (matches workflow timeout)
  * Update these placeholders to match live DOM attributes if Muse AI changes its signup UI.
  */
 const SELECTORS = {
-  // Optional initial button/link to open the signup form on the landing page
   signUpTrigger: [
     'a:has-text("Sign up")',
     'button:has-text("Sign up")',
     'a:has-text("Get started")',
     'button:has-text("Get started")',
   ],
-  // Email or phone input field
   contactInput: [
     'input[type="email"]',
     'input[type="tel"]',
@@ -44,7 +44,6 @@ const SELECTORS = {
     'input[placeholder*="email" i]',
     'input[placeholder*="phone" i]',
   ],
-  // Submit button for email/phone step
   submitContactButton: [
     'button[type="submit"]',
     'button:has-text("Continue")',
@@ -52,7 +51,6 @@ const SELECTORS = {
     'button:has-text("Send code")',
     'button:has-text("Sign up")',
   ],
-  // OTP / verification code input
   otpInput: [
     'input[autocomplete="one-time-code"]',
     'input[name="code"]',
@@ -60,46 +58,57 @@ const SELECTORS = {
     'input[placeholder*="code" i]',
     'input[aria-label*="code" i]',
   ],
-  // Submit button for OTP step
   submitOtpButton: [
     'button[type="submit"]',
     'button:has-text("Verify")',
     'button:has-text("Confirm")',
     'button:has-text("Continue")',
   ],
-  // Indicators that a CAPTCHA / anti-bot gate appeared (stop & report — never bypass)
+  // CAPTCHA / anti-bot gate (stop & report — never bypass)
   captchaIndicators: [
     'iframe[src*="recaptcha"]',
     'iframe[src*="hcaptcha"]',
     'iframe[src*="challenges.cloudflare.com"]',
-    '[data-sitekey]',
-    'text=/verify you are human|captcha|security check/i',
+    "[data-sitekey]",
+    "text=/verify you are human|captcha|security check/i",
   ],
-  // Indicators that the region / IP is blocked
+  // Age / DOB verification gate
+  ageVerificationIndicators: [
+    'input[name*="birth" i]',
+    'input[name*="dob" i]',
+    'input[placeholder*="birth" i]',
+    'input[aria-label*="birth" i]',
+    "text=/age verification|verify your age|confirm your age|date of birth|enter your birthday|how old are you|must be at least (13|16|18)/i",
+  ],
+  // Region / IP restriction
   regionBlockIndicators: [
-    'text=/not available in your (country|region)/i',
-    'text=/region not supported/i',
-    'text=/unavailable in your location/i',
-    'text=/access denied/i',
+    "text=/not available in your (country|region)/i",
+    "text=/region not supported/i",
+    "text=/unavailable in your location/i",
+    "text=/access denied/i",
   ],
-  // Indicators that signup landed on a waitlist
+  // Waitlist gate
   waitlistIndicators: [
-    'text=/waitlist/i',
-    'text=/you\'re on the list/i',
-    'text=/join the waitlist/i',
+    "text=/waitlist/i",
+    "text=/you're on the list/i",
+    "text=/join the waitlist/i",
   ],
-  // Indicators that account creation succeeded
+  // Account already exists
+  alreadyExistsIndicators: [
+    "text=/already (have an account|exists|registered|in use|taken)/i",
+  ],
+  // Account creation succeeded
   successIndicators: [
-    'text=/welcome to muse/i',
-    'text=/account created/i',
-    'text=/finish setting up/i',
+    "text=/welcome to muse/i",
+    "text=/account created/i",
+    "text=/finish setting up/i",
     '[data-testid="dashboard"]',
   ],
   // Generic inline error indicators (e.g. invalid OTP or rate limit)
   errorIndicators: [
     '[role="alert"]',
-    'text=/invalid code|incorrect code|code expired/i',
-    'text=/too many attempts|try again later/i',
+    "text=/invalid code|incorrect code|code expired/i",
+    "text=/too many attempts|try again later|something went wrong/i",
   ],
 };
 
@@ -123,6 +132,35 @@ export function parseProxyUrl(rawProxyUrl) {
   return proxy;
 }
 
+/**
+ * Strips any accidental contact/OTP/URL-query leakage and trims error text for Telegram.
+ */
+function sanitizeReason(rawText, secretsToRedact = []) {
+  let clean = String(rawText || "Unknown error")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  for (const secret of secretsToRedact) {
+    if (secret && secret.length >= 3) {
+      clean = clean.split(secret).join("[redacted]");
+    }
+  }
+  if (clean.length > 220) {
+    clean = `${clean.slice(0, 217)}...`;
+  }
+  return clean;
+}
+
+async function safePageLocation(page) {
+  try {
+    const parsed = new URL(page.url());
+    const title = await page.title().catch(() => "");
+    return `${parsed.origin}${parsed.pathname}${title ? ` ("${title.slice(0, 60)}")` : ""}`;
+  } catch {
+    return "unknown page";
+  }
+}
+
 async function findFirstVisible(page, selectorList, timeoutMs = 1500) {
   for (const selector of selectorList) {
     try {
@@ -137,6 +175,19 @@ async function findFirstVisible(page, selectorList, timeoutMs = 1500) {
   return null;
 }
 
+async function extractErrorDetail(page, secretsToRedact = []) {
+  const errLocator = await findFirstVisible(page, SELECTORS.errorIndicators, 600);
+  if (!errLocator) {
+    return null;
+  }
+  try {
+    const text = await errLocator.innerText({ timeout: 1000 });
+    return sanitizeReason(text, secretsToRedact);
+  } catch {
+    return null;
+  }
+}
+
 async function detectPageState(page) {
   if (await findFirstVisible(page, SELECTORS.captchaIndicators, 400)) {
     return "captcha";
@@ -144,8 +195,14 @@ async function detectPageState(page) {
   if (await findFirstVisible(page, SELECTORS.regionBlockIndicators, 400)) {
     return "region_blocked";
   }
+  if (await findFirstVisible(page, SELECTORS.ageVerificationIndicators, 400)) {
+    return "age_verification";
+  }
   if (await findFirstVisible(page, SELECTORS.waitlistIndicators, 400)) {
     return "waitlist";
+  }
+  if (await findFirstVisible(page, SELECTORS.alreadyExistsIndicators, 400)) {
+    return "already_exists";
   }
   if (await findFirstVisible(page, SELECTORS.otpInput, 400)) {
     return "otp_required";
@@ -202,6 +259,27 @@ async function pollForOtp(chatId, sessionId) {
   return { status: "timeout", otp: null };
 }
 
+function formatOutcomeMessage(state, { detail, location, phase }) {
+  switch (state) {
+    case "success":
+      return "✅ Account Created: Your Muse AI account signup succeeded!";
+    case "waitlist":
+      return "⏳ Waitlist: Muse AI placed this signup on the waitlist. Check your email/SMS for waitlist confirmation.";
+    case "age_verification":
+      return `🔞 Age Verification Stuck: Signup stopped at an age / date-of-birth verification step on Muse AI (${phase}).`;
+    case "captcha":
+      return `🧩 CAPTCHA Blocked: Muse AI displayed a CAPTCHA / anti-bot verification gate (${phase}). Automated signup stopped cleanly.`;
+    case "region_blocked":
+      return `🌍 Region / IP Blocked: Muse AI blocked signup from this US runner (${phase}). Configure PROXY_URL with a US ISP/residential proxy and try again.`;
+    case "already_exists":
+      return "ℹ️ Account Already Exists: This email or phone number is already registered on Muse AI.";
+    case "error":
+      return `❌ Failed (${phase}): Muse AI returned an error${detail ? ` — "${detail}"` : ""}.`;
+    default:
+      return `❌ Failed (${phase}): Unrecognized page state at ${location}. Selectors in scripts/create-muse.mjs may need updating.`;
+  }
+}
+
 async function main() {
   const sessionId = process.env.SESSION_ID?.trim();
   const chatId = process.env.CHAT_ID?.trim();
@@ -215,10 +293,15 @@ async function main() {
   const session = await getSession(chatId);
   if (!session || session.sessionId !== sessionId || !session.contact) {
     console.log("Session missing, expired, or cancelled before runner started.");
+    await sendTelegramMessage(
+      chatId,
+      "❌ Failed (startup): Session was missing, expired, or cancelled before the US runner started."
+    ).catch(() => {});
     return;
   }
 
   const contact = String(session.contact);
+  const redactList = [contact, process.env.PROXY_URL || ""];
   const proxy = parseProxyUrl(process.env.PROXY_URL);
   console.log(`Proxy configured: ${proxy ? "yes" : "no"}`);
 
@@ -250,14 +333,12 @@ async function main() {
 
     // Check immediate gates before interacting
     const initialState = await detectPageState(page);
-    if (initialState === "captcha") {
-      finalMessage =
-        "Muse AI displayed a CAPTCHA / anti-bot verification gate. Automated signup cannot proceed—please try again later or sign up manually.";
-      return;
-    }
-    if (initialState === "region_blocked") {
-      finalMessage =
-        "Muse AI reported a region or IP restriction from this runner. If using datacenter IPs, configure PROXY_URL with a US residential/ISP proxy.";
+    if (["captcha", "region_blocked", "age_verification", "waitlist"].includes(initialState)) {
+      finalMessage = formatOutcomeMessage(initialState, {
+        detail: await extractErrorDetail(page, redactList),
+        location: await safePageLocation(page),
+        phase: "initial page load",
+      });
       return;
     }
 
@@ -274,13 +355,15 @@ async function main() {
 
     if (!contactField) {
       const postClickState = await detectPageState(page);
-      if (postClickState === "waitlist") {
-        finalMessage = "Muse AI is currently showing a waitlist page instead of direct signup.";
-      } else if (postClickState === "captcha") {
-        finalMessage = "Muse AI displayed a CAPTCHA gate before signup. Automated signup stopped.";
+      const location = await safePageLocation(page);
+      if (postClickState !== "unknown") {
+        finalMessage = formatOutcomeMessage(postClickState, {
+          detail: await extractErrorDetail(page, redactList),
+          location,
+          phase: "opening signup form",
+        });
       } else {
-        finalMessage =
-          "Could not locate the email/phone signup input on Muse AI. Selectors in scripts/create-muse.mjs may need updating.";
+        finalMessage = `❌ Failed (signup form): Could not locate the email/phone input on ${location}. Selectors in scripts/create-muse.mjs may need updating.`;
       }
       return;
     }
@@ -297,37 +380,25 @@ async function main() {
     console.log("Submitted contact; awaiting response state...");
     const postSubmitState = await waitForPageState(
       page,
-      ["otp_required", "captcha", "region_blocked", "waitlist", "success", "error"],
+      [
+        "otp_required",
+        "captcha",
+        "region_blocked",
+        "age_verification",
+        "waitlist",
+        "already_exists",
+        "success",
+        "error",
+      ],
       25_000
     );
 
-    if (postSubmitState === "captcha") {
-      finalMessage =
-        "Muse AI presented a CAPTCHA after submitting your contact details. Automated signup stopped cleanly.";
-      return;
-    }
-    if (postSubmitState === "region_blocked") {
-      finalMessage =
-        "Muse AI blocked signup due to region/IP restrictions. Consider enabling a US ISP/residential PROXY_URL.";
-      return;
-    }
-    if (postSubmitState === "waitlist") {
-      finalMessage =
-        "Muse AI placed this signup on a waitlist. Check your inbox/SMS for waitlist confirmation.";
-      return;
-    }
-    if (postSubmitState === "success") {
-      finalMessage = "Your Muse AI account signup appears to have succeeded!";
-      return;
-    }
-    if (postSubmitState === "error") {
-      finalMessage =
-        "Muse AI returned an error after submitting your email/phone. Please verify your details and try again after the cooldown.";
-      return;
-    }
     if (postSubmitState !== "otp_required") {
-      finalMessage =
-        "Signup submitted, but the next page state was not recognized (no OTP prompt or confirmation detected). Selectors may need updating.";
+      finalMessage = formatOutcomeMessage(postSubmitState, {
+        detail: await extractErrorDetail(page, redactList),
+        location: await safePageLocation(page),
+        phase: "after contact submit",
+      });
       return;
     }
 
@@ -346,7 +417,7 @@ async function main() {
 
     await sendTelegramMessage(
       chatId,
-      "Muse AI sent a verification code (OTP). Please reply here with the code within 3 minutes."
+      "🔐 OTP Required: Muse AI sent a verification code. Please reply here with the code within 3 minutes."
     );
     console.log("Waiting for OTP via Redis...");
 
@@ -357,14 +428,15 @@ async function main() {
     }
     if (otpResult.status === "timeout" || !otpResult.otp) {
       finalMessage =
-        "Verification timed out after 3 minutes without receiving an OTP. Your session has been cleared.";
+        "⏱️ Timeout: No OTP received within 3 minutes. Your session has been cleared—send /create to try again.";
       return;
     }
 
+    redactList.push(otpResult.otp);
+
     const otpField = await findFirstVisible(page, SELECTORS.otpInput, 5_000);
     if (!otpField) {
-      finalMessage =
-        "The OTP input field is no longer visible on Muse AI (the page may have expired). Please try again later.";
+      finalMessage = `❌ Failed (OTP entry): The OTP input field is no longer visible at ${await safePageLocation(page)} (the page may have expired).`;
       return;
     }
 
@@ -379,32 +451,27 @@ async function main() {
     console.log("Submitted OTP; checking final signup outcome...");
     const finalState = await waitForPageState(
       page,
-      ["success", "waitlist", "region_blocked", "captcha", "error"],
+      [
+        "success",
+        "waitlist",
+        "age_verification",
+        "region_blocked",
+        "captcha",
+        "already_exists",
+        "error",
+      ],
       25_000
     );
 
-    if (finalState === "success") {
-      finalMessage = "Success! Your Muse AI account has been verified and created.";
-    } else if (finalState === "waitlist") {
-      finalMessage =
-        "Verification succeeded, and Muse AI placed your account on the waitlist.";
-    } else if (finalState === "region_blocked") {
-      finalMessage =
-        "Muse AI blocked completion due to region/IP restrictions. Try again with a US ISP/residential PROXY_URL.";
-    } else if (finalState === "captcha") {
-      finalMessage =
-        "Muse AI triggered a CAPTCHA after OTP submission. Automated signup stopped.";
-    } else if (finalState === "error") {
-      finalMessage =
-        "Muse AI rejected the verification code or returned an error. Please try /create again after the cooldown.";
-    } else {
-      finalMessage =
-        "OTP was submitted, but Muse AI's final confirmation state could not be verified automatically. Please check your email/account directly.";
-    }
+    finalMessage = formatOutcomeMessage(finalState, {
+      detail: await extractErrorDetail(page, redactList),
+      location: await safePageLocation(page),
+      phase: "after OTP submit",
+    });
   } catch (err) {
-    console.error("Runner error:", err instanceof Error ? err.message : "unknown");
-    finalMessage =
-      "An unexpected error occurred during Muse AI signup. Your temporary session data has been cleared.";
+    const safeErr = sanitizeReason(err instanceof Error ? err.message : String(err), redactList);
+    console.error("Runner error:", safeErr);
+    finalMessage = `❌ Failed (runner error): ${safeErr}`;
   } finally {
     if (browser) {
       await browser.close().catch(() => {});
