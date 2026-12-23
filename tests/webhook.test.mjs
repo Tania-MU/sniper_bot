@@ -6,7 +6,7 @@ import handler, {
   verifySecretToken,
 } from "../api/webhook.js";
 import { formatRemainingTime } from "../lib/redis.mjs";
-import { parseProxyUrl } from "../scripts/create-muse.mjs";
+import { generateRandomProfile, parseProxyUrl } from "../scripts/create-muse.mjs";
 
 function createMockRes() {
   const res = {
@@ -168,6 +168,21 @@ test("validateContact & validateOtp & formatRemainingTime & parseProxyUrl", () =
     password: "s3cr3t",
   });
   assert.equal(parseProxyUrl(""), undefined);
+});
+
+test("generateRandomProfile always creates a valid name and 22+ birth date", () => {
+  const fixedNow = new Date("2026-12-24T00:00:00Z");
+  for (let i = 0; i < 20; i++) {
+    const p = generateRandomProfile(fixedNow);
+    assert.ok(p.firstName.length > 0);
+    assert.ok(p.lastName.length > 0);
+    assert.equal(p.fullName, `${p.firstName} ${p.lastName}`);
+    assert.match(p.iso, /^\d{4}-\d{2}-\d{2}$/);
+    assert.match(p.us, /^\d{2}\/\d{2}\/\d{4}$/);
+    const birthDate = new Date(`${p.iso}T00:00:00Z`);
+    const ageYears = (fixedNow - birthDate) / (365.25 * 24 * 60 * 60 * 1000);
+    assert.ok(ageYears >= 22, `Expected age >= 22, got ${ageYears}`);
+  }
 });
 
 test("webhook rejects non-POST with 405 and invalid/mismatched-length secret with 401", async () => {

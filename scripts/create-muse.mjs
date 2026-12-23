@@ -10,6 +10,7 @@
  *   invalid_otp/error, timeout, and unexpected failures with sanitized reason.
  */
 
+import crypto from "node:crypto";
 import { chromium } from "playwright";
 import {
   OTP_TTL_SECONDS,
@@ -64,6 +65,72 @@ const SELECTORS = {
     'button:has-text("Confirm")',
     'button:has-text("Continue")',
   ],
+  // Optional Name & Birth Date fields (auto-filled with random 22+ profile when shown)
+  firstNameInput: [
+    'input[name="firstName" i]',
+    'input[name="first_name" i]',
+    'input[autocomplete="given-name"]',
+    'input[placeholder*="first name" i]',
+  ],
+  lastNameInput: [
+    'input[name="lastName" i]',
+    'input[name="last_name" i]',
+    'input[autocomplete="family-name"]',
+    'input[placeholder*="last name" i]',
+  ],
+  fullNameInput: [
+    'input[name="name" i]',
+    'input[name="fullName" i]',
+    'input[name="full_name" i]',
+    'input[autocomplete="name"]',
+    'input[placeholder*="full name" i]',
+    'input[placeholder*="your name" i]',
+  ],
+  dobDateInput: [
+    'input[type="date"]',
+  ],
+  dobTextInput: [
+    'input[name*="birth" i]',
+    'input[name*="dob" i]',
+    'input[autocomplete="bday"]',
+    'input[placeholder*="MM/DD/YYYY" i]',
+    'input[placeholder*="YYYY" i]',
+    'input[placeholder*="birth" i]',
+    'input[aria-label*="birth" i]',
+  ],
+  dobMonthSelect: [
+    'select[name*="month" i]',
+    'select[aria-label*="month" i]',
+    'select[autocomplete="bday-month"]',
+  ],
+  dobDaySelect: [
+    'select[name*="day" i]',
+    'select[aria-label*="day" i]',
+    'select[autocomplete="bday-day"]',
+  ],
+  dobYearSelect: [
+    'select[name*="year" i]',
+    'select[aria-label*="year" i]',
+    'select[autocomplete="bday-year"]',
+  ],
+  dobMonthInput: [
+    'input[name*="month" i]',
+    'input[aria-label*="month" i]',
+    'input[autocomplete="bday-month"]',
+    'input[placeholder="MM" i]',
+  ],
+  dobDayInput: [
+    'input[name*="day" i]',
+    'input[aria-label*="day" i]',
+    'input[autocomplete="bday-day"]',
+    'input[placeholder="DD" i]',
+  ],
+  dobYearInput: [
+    'input[name*="year" i]',
+    'input[aria-label*="year" i]',
+    'input[autocomplete="bday-year"]',
+    'input[placeholder="YYYY" i]',
+  ],
   // CAPTCHA / anti-bot gate (stop & report — never bypass)
   captchaIndicators: [
     'iframe[src*="recaptcha"]',
@@ -72,13 +139,9 @@ const SELECTORS = {
     "[data-sitekey]",
     "text=/verify you are human|captcha|security check/i",
   ],
-  // Age / DOB verification gate
+  // Hard age verification gate (e.g., ID upload, selfie check, or age restriction block)
   ageVerificationIndicators: [
-    'input[name*="birth" i]',
-    'input[name*="dob" i]',
-    'input[placeholder*="birth" i]',
-    'input[aria-label*="birth" i]',
-    "text=/age verification|verify your age|confirm your age|date of birth|enter your birthday|how old are you|must be at least (13|16|18)/i",
+    "text=/verify your age|age verification required|upload.*(id|document)|government id|selfie.*age|unable to verify your age|age restricted|must be at least (13|16|18)/i",
   ],
   // Region / IP restriction
   regionBlockIndicators: [
@@ -111,6 +174,154 @@ const SELECTORS = {
     "text=/too many attempts|try again later|something went wrong/i",
   ],
 };
+
+const FIRST_NAMES = [
+  "Alex", "Jordan", "Taylor", "Morgan", "Casey", "Riley", "Cameron", "Avery",
+  "Quinn", "Parker", "Logan", "Peyton", "Skyler", "Drew", "Hayden", "Rowan",
+  "Liam", "Noah", "Ethan", "Lucas", "Mason", "Maya", "Chloe", "Zoe",
+];
+const LAST_NAMES = [
+  "Carter", "Bennett", "Brooks", "Hayes", "Foster", "Reed", "Morgan", "Cooper",
+  "Bailey", "Parker", "Collins", "Stewart", "Morris", "Rogers", "Cook", "Bell",
+  "Murphy", "Rivera", "Howard", "Ward", "Torres", "Peterson", "Gray", "James",
+];
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+
+function pickRandom(list) {
+  return list[crypto.randomInt(0, list.length)];
+}
+
+/**
+ * Generates a random name and a random birth date guaranteed to be 22+ years old.
+ */
+export function generateRandomProfile(now = new Date()) {
+  const firstName = pickRandom(FIRST_NAMES);
+  const lastName = pickRandom(LAST_NAMES);
+  const currentYear = now.getUTCFullYear();
+  // Between 23 and 36 years prior guarantees >= 22 years old regardless of month/day.
+  const year = crypto.randomInt(currentYear - 36, currentYear - 22);
+  const month = crypto.randomInt(1, 13);
+  const day = crypto.randomInt(1, 29);
+
+  const mm = String(month).padStart(2, "0");
+  const dd = String(day).padStart(2, "0");
+  const yyyy = String(year);
+
+  return {
+    firstName,
+    lastName,
+    fullName: `${firstName} ${lastName}`,
+    year: yyyy,
+    month: String(month),
+    monthPadded: mm,
+    monthName: MONTH_NAMES[month - 1],
+    day: String(day),
+    dayPadded: dd,
+    iso: `${yyyy}-${mm}-${dd}`,
+    us: `${mm}/${dd}/${yyyy}`,
+  };
+}
+
+async function selectBestOption(locator, candidates) {
+  for (const candidate of candidates) {
+    try {
+      await locator.selectOption(candidate, { timeout: 1000 });
+      return true;
+    } catch {
+      // Try next candidate value/label
+    }
+  }
+  return false;
+}
+
+/**
+ * Auto-fills any visible Name and Birth Date (22+) fields on the current page.
+ * Returns true if at least one field was filled.
+ */
+async function fillProfileDetailsIfPresent(page, profile) {
+  let filled = false;
+
+  const firstField = await findFirstVisible(page, SELECTORS.firstNameInput, 600);
+  const lastField = await findFirstVisible(page, SELECTORS.lastNameInput, 600);
+  if (firstField) {
+    await firstField.fill(profile.firstName);
+    filled = true;
+  }
+  if (lastField) {
+    await lastField.fill(profile.lastName);
+    filled = true;
+  }
+  if (!firstField && !lastField) {
+    const fullField = await findFirstVisible(page, SELECTORS.fullNameInput, 600);
+    if (fullField) {
+      await fullField.fill(profile.fullName);
+      filled = true;
+    }
+  }
+
+  // Birth date: try <input type="date">, then single text DOB, then split Month/Day/Year controls.
+  const dateInput = await findFirstVisible(page, SELECTORS.dobDateInput, 600);
+  if (dateInput) {
+    await dateInput.fill(profile.iso);
+    filled = true;
+  } else {
+    const textDob = await findFirstVisible(page, SELECTORS.dobTextInput, 600);
+    if (textDob) {
+      await textDob.fill(profile.us);
+      filled = true;
+    } else {
+      const monthSelect = await findFirstVisible(page, SELECTORS.dobMonthSelect, 500);
+      const daySelect = await findFirstVisible(page, SELECTORS.dobDaySelect, 500);
+      const yearSelect = await findFirstVisible(page, SELECTORS.dobYearSelect, 500);
+
+      if (monthSelect) {
+        const ok = await selectBestOption(monthSelect, [
+          { value: profile.monthPadded },
+          { value: profile.month },
+          { label: profile.monthName },
+          { label: profile.monthName.slice(0, 3) },
+        ]);
+        if (ok) filled = true;
+      }
+      if (daySelect) {
+        const ok = await selectBestOption(daySelect, [
+          { value: profile.dayPadded },
+          { value: profile.day },
+          { label: profile.day },
+        ]);
+        if (ok) filled = true;
+      }
+      if (yearSelect) {
+        const ok = await selectBestOption(yearSelect, [
+          { value: profile.year },
+          { label: profile.year },
+        ]);
+        if (ok) filled = true;
+      }
+
+      const monthInput = !monthSelect ? await findFirstVisible(page, SELECTORS.dobMonthInput, 400) : null;
+      const dayInput = !daySelect ? await findFirstVisible(page, SELECTORS.dobDayInput, 400) : null;
+      const yearInput = !yearSelect ? await findFirstVisible(page, SELECTORS.dobYearInput, 400) : null;
+      if (monthInput) {
+        await monthInput.fill(profile.monthPadded);
+        filled = true;
+      }
+      if (dayInput) {
+        await dayInput.fill(profile.dayPadded);
+        filled = true;
+      }
+      if (yearInput) {
+        await yearInput.fill(profile.year);
+        filled = true;
+      }
+    }
+  }
+
+  return filled;
+}
 
 /**
  * Parses an optional PROXY_URL (e.g. http://user:pass@host:port) into Playwright's proxy config.
@@ -301,6 +512,7 @@ async function main() {
   }
 
   const contact = String(session.contact);
+  const profile = generateRandomProfile();
   const redactList = [contact, process.env.PROXY_URL || ""];
   const proxy = parseProxyUrl(process.env.PROXY_URL);
   console.log(`Proxy configured: ${proxy ? "yes" : "no"}`);
@@ -368,6 +580,9 @@ async function main() {
       return;
     }
 
+    // Fill any visible Name / Birth Date (22+) fields alongside contact input
+    await fillProfileDetailsIfPresent(page, profile);
+
     // Submit email/phone (never logged)
     await contactField.fill(contact);
     const submitBtn = await findFirstVisible(page, SELECTORS.submitContactButton, 3_000);
@@ -378,6 +593,16 @@ async function main() {
     }
 
     console.log("Submitted contact; awaiting response state...");
+    await page.waitForTimeout(2_000);
+
+    // If a separate Name / DOB step appeared after contact submit, fill and continue
+    if (await fillProfileDetailsIfPresent(page, profile)) {
+      console.log("Filled random name and 22+ birth date step; continuing...");
+      const nextBtn = await findFirstVisible(page, SELECTORS.submitContactButton, 3_000);
+      if (nextBtn) {
+        await nextBtn.click();
+      }
+    }
     const postSubmitState = await waitForPageState(
       page,
       [
@@ -449,6 +674,17 @@ async function main() {
     }
 
     console.log("Submitted OTP; checking final signup outcome...");
+    await page.waitForTimeout(2_500);
+
+    // If a post-OTP Name / DOB onboarding step appeared, fill random 22+ profile and submit
+    if (await fillProfileDetailsIfPresent(page, profile)) {
+      console.log("Filled post-OTP random name and 22+ birth date; continuing...");
+      const continueBtn = await findFirstVisible(page, SELECTORS.submitContactButton, 3_000);
+      if (continueBtn) {
+        await continueBtn.click();
+      }
+    }
+
     const finalState = await waitForPageState(
       page,
       [
