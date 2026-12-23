@@ -1,0 +1,9 @@
+.env
+.env.local
+__pycache__/
+bot.log
+node_modules/
+.vercel/
+playwright-report/
+test-results/
+
