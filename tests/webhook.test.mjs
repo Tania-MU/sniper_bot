@@ -24,7 +24,7 @@ function createMockRes() {
   return res;
 }
 
-function createHarness({ githubShouldFail = false } = {}) {
+function createHarness({ githubShouldFail = false, cooldownSeconds = "300" } = {}) {
   const store = new Map(); // key -> { value, ttl }
   const telegramMessages = [];
   const githubDispatches = [];
@@ -36,6 +36,11 @@ function createHarness({ githubShouldFail = false } = {}) {
   process.env.GITHUB_TOKEN = "mock-gh-token";
   process.env.GITHUB_OWNER = "acme";
   process.env.GITHUB_REPO = "muse-bot";
+  if (cooldownSeconds === null) {
+    delete process.env.COOLDOWN_SECONDS;
+  } else {
+    process.env.COOLDOWN_SECONDS = String(cooldownSeconds);
+  }
 
   const originalFetch = globalThis.fetch;
 
@@ -257,7 +262,22 @@ test("GitHub dispatch failure rolls back session and cooldown and still returns 
     assert.equal(res.statusCode, 200);
     assert.equal(h.store.has("session:1001"), false);
     assert.equal(h.store.has("cooldown:2002"), false);
-    assert.match(h.telegramMessages.at(-1).text, /cooldown was not consumed/);
+    assert.match(h.telegramMessages.at(-1).text, /Failed to start the US signup runner/);
+  } finally {
+    h.restore();
+  }
+});
+
+test("cooldown is disabled by default when COOLDOWN_SECONDS is unset", async () => {
+  const h = createHarness({ cooldownSeconds: null });
+  try {
+    await handler(makeWebhookReq({ text: "/create" }), createMockRes());
+    await handler(makeWebhookReq({ text: "test@example.com" }), createMockRes());
+    assert.equal(h.store.has("cooldown:2002"), false);
+
+    await handler(makeWebhookReq({ text: "/cancel" }), createMockRes());
+    await handler(makeWebhookReq({ text: "/create" }), createMockRes());
+    assert.equal(JSON.parse(h.store.get("session:1001").value).status, "awaiting_email");
   } finally {
     h.restore();
   }

@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import {
-  COOLDOWN_TTL_SECONDS,
   OTP_TTL_SECONDS,
   SESSION_TTL_SECONDS,
   acquireCooldown,
@@ -16,6 +15,19 @@ import { sendTelegramMessage } from "../lib/telegram.mjs";
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PHONE_REGEX = /^\+?[0-9][0-9\s\-().]{6,18}[0-9]$/;
 const OTP_REGEX = /^[A-Za-z0-9]{4,10}$/;
+
+/**
+ * Cooldown duration in seconds.
+ * Defaults to 0 (disabled for testing). Set COOLDOWN_SECONDS=300 in Vercel to re-enable.
+ */
+function getCooldownSeconds() {
+  const raw = process.env.COOLDOWN_SECONDS;
+  if (raw === undefined || raw === "") {
+    return 0;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+}
 
 /**
  * Constant-time secret token verification.
@@ -137,13 +149,16 @@ async function handleCreate(chatId, userId) {
     return;
   }
 
-  const remainingSeconds = await getCooldownTtl(userId);
-  if (remainingSeconds > 0) {
-    await sendTelegramMessage(
-      chatId,
-      `Please wait ${formatRemainingTime(remainingSeconds)} before trying again.`
-    );
-    return;
+  const cooldownSeconds = getCooldownSeconds();
+  if (cooldownSeconds > 0) {
+    const remainingSeconds = await getCooldownTtl(userId);
+    if (remainingSeconds > 0) {
+      await sendTelegramMessage(
+        chatId,
+        `Please wait ${formatRemainingTime(remainingSeconds)} before trying again.`
+      );
+      return;
+    }
   }
 
   const now = Date.now();
@@ -195,16 +210,19 @@ async function handlePlainText(chatId, userId, text) {
       return;
     }
 
-    // Atomically acquire the 5-minute cooldown to prevent double-submit races.
-    const acquired = await acquireCooldown(userId, COOLDOWN_TTL_SECONDS);
-    if (!acquired) {
-      const remainingSeconds = await getCooldownTtl(userId);
-      await deleteSession(chatId);
-      await sendTelegramMessage(
-        chatId,
-        `Please wait ${formatRemainingTime(remainingSeconds)} before trying again.`
-      );
-      return;
+    const cooldownSeconds = getCooldownSeconds();
+    if (cooldownSeconds > 0) {
+      // Atomically acquire the cooldown lock to prevent double-submit races.
+      const acquired = await acquireCooldown(userId, cooldownSeconds);
+      if (!acquired) {
+        const remainingSeconds = await getCooldownTtl(userId);
+        await deleteSession(chatId);
+        await sendTelegramMessage(
+          chatId,
+          `Please wait ${formatRemainingTime(remainingSeconds)} before trying again.`
+        );
+        return;
+      }
     }
 
     const updatedSession = {
@@ -222,12 +240,16 @@ async function handlePlainText(chatId, userId, text) {
         chatId,
       });
     } catch (err) {
-      // Roll back session and cooldown if dispatch failed before any workflow started.
+      // Roll back session (and cooldown if enabled) if dispatch failed before any workflow started.
       console.error("GitHub dispatch error:", err instanceof Error ? err.message : "unknown");
-      await Promise.allSettled([deleteSession(chatId), releaseCooldown(userId)]);
+      const rollbacks = [deleteSession(chatId)];
+      if (cooldownSeconds > 0) {
+        rollbacks.push(releaseCooldown(userId));
+      }
+      await Promise.allSettled(rollbacks);
       await sendTelegramMessage(
         chatId,
-        "Failed to start the US signup runner right now. Your cooldown was not consumed—please try /create again in a moment."
+        "Failed to start the US signup runner right now. Please try /create again in a moment."
       );
       return;
     }
