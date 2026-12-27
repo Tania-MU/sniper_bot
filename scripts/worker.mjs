@@ -7,6 +7,8 @@
  */
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deleteSessionIfMatches, dequeueSignupJob } from "../lib/redis.mjs";
@@ -14,8 +16,17 @@ import { sendTelegramMessage } from "../lib/telegram.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_SCRIPT = path.join(__dirname, "create-muse.mjs");
+const HEARTBEAT_FILE = path.join(os.tmpdir(), "worker-heartbeat");
 const POLL_MS = Number(process.env.WORKER_POLL_MS) || 2_500;
 const MAX_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY) || 1);
+
+function touchHeartbeat() {
+  try {
+    fs.writeFileSync(HEARTBEAT_FILE, String(Date.now()));
+  } catch {
+    // non-fatal
+  }
+}
 
 async function logEgressCountry() {
   try {
@@ -71,6 +82,8 @@ function sleep(ms) {
 
 async function startWorker() {
   console.log(`[worker] Starting Muse AI queue worker (concurrency=${MAX_CONCURRENCY}, poll=${POLL_MS}ms)...`);
+  touchHeartbeat();
+  setInterval(touchHeartbeat, 15_000).unref();
   await logEgressCountry();
 
   const active = new Set();
