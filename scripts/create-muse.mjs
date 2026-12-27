@@ -175,12 +175,14 @@ const SELECTORS = {
   alreadyExistsIndicators: [
     "text=/already (have an account|exists|registered|in use|taken)/i",
   ],
-  // Account creation succeeded
+  // Account creation succeeded (checked AFTER region_blocked & waitlist in detectPageState)
   successIndicators: [
     "text=/welcome to muse/i",
     "text=/account created/i",
     "text=/meet your muse/i",
     "text=/start chatting/i",
+    'button[data-pel-click="onboarding_settings_click"]',
+    "textarea",
     '[data-testid="dashboard"]',
   ],
   // Generic inline error indicators (do NOT include bare [role="alert"] since Muse has an empty live region)
@@ -275,8 +277,9 @@ async function selectComboboxOption(page, comboboxLocator, candidateTexts) {
     return wanted.includes(txt);
   };
 
+  // Already holds target value from an earlier step — do not re-open or count as a new edit
   if (await hasWantedValue()) {
-    return true;
+    return false;
   }
 
   try {
@@ -308,14 +311,14 @@ async function selectComboboxOption(page, comboboxLocator, candidateTexts) {
 }
 
 /**
- * Fills an input only if it is editable (skips disabled fields during "Creating account…").
+ * Fills an input only if it is editable and does not already hold the target value.
  */
 async function safeFill(locator, value) {
   if (!(await locator.isEditable({ timeout: 500 }).catch(() => false))) {
     return false;
   }
   if ((await locator.inputValue().catch(() => "")) === value) {
-    return true;
+    return false;
   }
   await locator.fill(value, { timeout: 3_000 });
   return true;
@@ -1055,11 +1058,14 @@ async function main() {
         finalMessage = `❌ Failed (onboarding step ${step}): ${clickRes.reason} at ${await safePageLocation(page)}. Check Actions logs for exact field metadata.`;
         return;
       }
-      const settle = await waitForProfileFormToSettle(page);
+      const settle = await waitForProfileFormToSettle(page, 35_000);
       if (settle === "still_enabled") {
         const detail = await extractErrorDetail(page, redactList);
         finalMessage = `❌ Failed (onboarding step ${step}): Meta rejected the name/birthday form${detail ? ` — "${detail}"` : ""}.`;
         return;
+      }
+      if (settle === "timeout") {
+        break;
       }
       await page.waitForTimeout(1_500);
     }

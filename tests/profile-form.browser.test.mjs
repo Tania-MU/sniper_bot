@@ -105,6 +105,9 @@ async function runScenario(opts) {
     const filled = await fillProfileDetailsIfPresent(page, profile);
     assert.equal(filled, true, "profile fields should be filled");
 
+    // Calling fill again on the exact same already-filled form must be a no-op (prevents step-2 double-submit)
+    assert.equal(await fillProfileDetailsIfPresent(page, profile), false);
+
     const year = await page.locator('[data-key="year"]').innerText();
     assert.equal(year, profile.year, "Radix year combobox should match the 22+ profile year");
     assert.notEqual(
