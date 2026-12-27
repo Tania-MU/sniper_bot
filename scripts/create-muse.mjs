@@ -252,25 +252,73 @@ async function selectBestOption(locator, candidates) {
   return false;
 }
 
-async function selectComboboxOption(page, comboboxLocator, candidateTexts) {
-  try {
-    await comboboxLocator.click({ timeout: 3000 });
-    await page.locator('[role="listbox"]').first().waitFor({ state: "visible", timeout: 3000 }).catch(() => {});
-    for (const label of candidateTexts) {
-      const exactOption = page.getByRole("option", { name: String(label), exact: true }).first();
-      if ((await exactOption.count()) > 0) {
-        await exactOption.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
-        await exactOption.click({ timeout: 3000 });
-        await page.waitForTimeout(200);
-        return true;
-      }
-    }
-    // Close dropdown if nothing matched
+/**
+ * Closes any open Radix/shadcn listbox popover. While a Radix Select is open it sets
+ * `pointer-events: none` on <body>, which makes every other click time out.
+ */
+async function closeOpenPopovers(page) {
+  for (let i = 0; i < 3; i++) {
+    const open = await page.locator('[role="listbox"]').first().isVisible().catch(() => false);
+    if (!open) break;
     await page.keyboard.press("Escape").catch(() => {});
-  } catch {
-    // Ignore and continue
+    await page.waitForTimeout(250);
   }
-  return false;
+  await page
+    .waitForFunction(() => getComputedStyle(document.body).pointerEvents !== "none", null, { timeout: 2_000 })
+    .catch(() => {});
+}
+
+async function selectComboboxOption(page, comboboxLocator, candidateTexts) {
+  const wanted = candidateTexts.map((c) => String(c).trim().toLowerCase());
+  const hasWantedValue = async () => {
+    const txt = ((await comboboxLocator.innerText().catch(() => "")) || "").trim().toLowerCase();
+    return wanted.includes(txt);
+  };
+
+  if (await hasWantedValue()) {
+    return true;
+  }
+
+  try {
+    await closeOpenPopovers(page);
+    await comboboxLocator.click({ timeout: 3_000 });
+    const listbox = page.locator('[role="listbox"]').first();
+    await listbox.waitFor({ state: "visible", timeout: 3_000 });
+
+    for (const label of candidateTexts) {
+      const option = listbox.getByRole("option", { name: String(label), exact: true }).first();
+      if ((await option.count()) === 0) continue;
+      await option.scrollIntoViewIfNeeded({ timeout: 3_000 }).catch(() => {});
+      try {
+        await option.click({ timeout: 3_000 });
+      } catch {
+        // Keyboard fallback: focus the option and confirm with Enter
+        await option.focus().catch(() => {});
+        await page.keyboard.press("Enter").catch(() => {});
+      }
+      break;
+    }
+  } catch {
+    // Ignore and continue; final value check below decides success
+  } finally {
+    await closeOpenPopovers(page);
+  }
+
+  return hasWantedValue();
+}
+
+/**
+ * Fills an input only if it is editable (skips disabled fields during "Creating account…").
+ */
+async function safeFill(locator, value) {
+  if (!(await locator.isEditable({ timeout: 500 }).catch(() => false))) {
+    return false;
+  }
+  if ((await locator.inputValue().catch(() => "")) === value) {
+    return true;
+  }
+  await locator.fill(value, { timeout: 3_000 });
+  return true;
 }
 
 /**
@@ -306,23 +354,20 @@ async function describeVisibleFormControls(page) {
  * Supports native inputs, split MM/DD/YYYY inputs, native <select>, and Radix/shadcn comboboxes.
  * Returns true if at least one field was filled.
  */
-async function fillProfileDetailsIfPresent(page, profile) {
+export async function fillProfileDetailsIfPresent(page, profile) {
   let filled = false;
 
   const firstField = await findFirstVisible(page, SELECTORS.firstNameInput, 500);
   const lastField = await findFirstVisible(page, SELECTORS.lastNameInput, 500);
-  if (firstField) {
-    await firstField.fill(profile.firstName);
+  if (firstField && (await safeFill(firstField, profile.firstName))) {
     filled = true;
   }
-  if (lastField) {
-    await lastField.fill(profile.lastName);
+  if (lastField && (await safeFill(lastField, profile.lastName))) {
     filled = true;
   }
   if (!firstField && !lastField) {
     const fullField = await findFirstVisible(page, SELECTORS.fullNameInput, 500);
-    if (fullField) {
-      await fullField.fill(profile.fullName);
+    if (fullField && (await safeFill(fullField, profile.fullName))) {
       filled = true;
     }
   }
@@ -392,6 +437,7 @@ async function fillProfileDetailsIfPresent(page, profile) {
         for (let i = 0; i < Math.min(comboCount, 4); i++) {
           const cb = comboboxes.nth(i);
           if (!(await cb.isVisible().catch(() => false))) continue;
+          if (!(await cb.isEnabled().catch(() => false))) continue;
           const label = ((await cb.innerText().catch(() => "")) + " " + (await cb.getAttribute("aria-label").catch(() => ""))).toLowerCase();
           if (label.includes("month")) {
             if (await selectComboboxOption(page, cb, [profile.monthName, profile.monthName.slice(0, 3), profile.monthPadded, profile.month])) {
@@ -436,20 +482,118 @@ async function fillProfileDetailsIfPresent(page, profile) {
   return filled;
 }
 
-async function clickSubmitWhenEnabled(page, timeoutMs = 8_000) {
+/**
+ * Returns non-PII info about whatever element sits on top of the button center (click interceptor).
+ */
+async function describeClickBlocker(buttonLocator) {
+  try {
+    return await buttonLocator.evaluate((btn) => {
+      const r = btn.getBoundingClientRect();
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      const bodyPe = getComputedStyle(document.body).pointerEvents;
+      if (!top) return `no element at button center (body pointer-events: ${bodyPe})`;
+      if (top === btn || btn.contains(top)) return `button is topmost (body pointer-events: ${bodyPe})`;
+      const role = top.getAttribute("role");
+      const slot = top.getAttribute("data-slot");
+      return `<${top.tagName.toLowerCase()}${role ? ` role=${role}` : ""}${slot ? ` data-slot=${slot}` : ""}> covers button (body pointer-events: ${bodyPe})`;
+    });
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * After a submit click, confirms something actually happened:
+ * URL changed, button disappeared, or button became disabled (e.g. "Creating account…").
+ */
+async function didSubmitTakeEffect(page, buttonLocator, startUrl, timeoutMs = 4_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (page.url() !== startUrl) return true;
+    if (!(await buttonLocator.isVisible().catch(() => false))) return true;
+    if (!(await buttonLocator.isEnabled().catch(() => true))) return true;
+    await page.waitForTimeout(300);
+  }
+  return false;
+}
+
+/**
+ * Waits for the button to become enabled, then submits with escalating fallbacks:
+ * 1. normal click  2. close popovers + force click  3. form.requestSubmit(button)
+ */
+export async function clickSubmitWhenEnabled(page, timeoutMs = 10_000) {
+  await closeOpenPopovers(page);
+
   const submitBtn = await findFirstVisible(page, SELECTORS.submitContactButton, 3_000);
   if (!submitBtn) {
     return { clicked: false, reason: "submit button not found" };
   }
+
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await submitBtn.isEnabled().catch(() => false)) {
-      await submitBtn.click({ timeout: 5_000 });
-      return { clicked: true, reason: null };
-    }
+  while (Date.now() < deadline && !(await submitBtn.isEnabled().catch(() => false))) {
     await page.waitForTimeout(400);
   }
-  return { clicked: false, reason: "submit button remained disabled after filling fields" };
+  if (!(await submitBtn.isEnabled().catch(() => false))) {
+    return { clicked: false, reason: "submit button remained disabled after filling fields" };
+  }
+
+  const startUrl = page.url();
+  const blocker = await describeClickBlocker(submitBtn);
+  const attempts = [
+    { name: "click", run: () => submitBtn.click({ timeout: 4_000 }) },
+    {
+      name: "force-click",
+      run: async () => {
+        await closeOpenPopovers(page);
+        await submitBtn.click({ timeout: 4_000, force: true });
+      },
+    },
+    {
+      name: "requestSubmit",
+      run: () =>
+        submitBtn.evaluate((btn) => {
+          const form = btn.closest("form");
+          if (form && typeof form.requestSubmit === "function") {
+            form.requestSubmit(btn);
+          } else {
+            btn.click();
+          }
+        }),
+    },
+  ];
+
+  for (const attempt of attempts) {
+    try {
+      await attempt.run();
+    } catch (err) {
+      console.log(`Submit attempt "${attempt.name}" failed: ${sanitizeReason(err instanceof Error ? err.message.split("\n")[0] : String(err))}`);
+      continue;
+    }
+    if (await didSubmitTakeEffect(page, submitBtn, startUrl)) {
+      if (attempt.name !== "click") {
+        console.log(`Submit succeeded via fallback "${attempt.name}" (blocker: ${blocker}).`);
+      }
+      return { clicked: true, reason: null };
+    }
+    console.log(`Submit attempt "${attempt.name}" had no visible effect; trying next fallback.`);
+  }
+
+  return { clicked: false, reason: `submit click was blocked (${blocker})` };
+}
+
+/**
+ * After submitting the Name + Birthday form, waits until it leaves the page.
+ * Returns "left", "still_enabled" (form came back editable, likely a validation error), or "timeout".
+ */
+export async function waitForProfileFormToSettle(page, timeoutMs = 25_000) {
+  const btn = page.locator('button[data-pel-click="login_birthday_continue_click"]').first();
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await btn.isVisible().catch(() => false))) return "left";
+    if (await btn.isEnabled().catch(() => false)) return "still_enabled";
+    await page.waitForTimeout(500);
+  }
+  return "timeout";
 }
 
 /**
@@ -784,7 +928,13 @@ async function main() {
         finalMessage = `❌ Failed (profile step): ${clickRes.reason} at ${await safePageLocation(page)}.`;
         return;
       }
-      await page.waitForTimeout(3_000);
+      const settle = await waitForProfileFormToSettle(page);
+      if (settle === "still_enabled") {
+        const detail = await extractErrorDetail(page, redactList);
+        finalMessage = `❌ Failed (profile step): Meta rejected the name/birthday form${detail ? ` — "${detail}"` : ""}.`;
+        return;
+      }
+      await page.waitForTimeout(1_500);
       postSubmitState = await waitForPageState(
         page,
         [
@@ -905,7 +1055,13 @@ async function main() {
         finalMessage = `❌ Failed (onboarding step ${step}): ${clickRes.reason} at ${await safePageLocation(page)}. Check Actions logs for exact field metadata.`;
         return;
       }
-      await page.waitForTimeout(3_000);
+      const settle = await waitForProfileFormToSettle(page);
+      if (settle === "still_enabled") {
+        const detail = await extractErrorDetail(page, redactList);
+        finalMessage = `❌ Failed (onboarding step ${step}): Meta rejected the name/birthday form${detail ? ` — "${detail}"` : ""}.`;
+        return;
+      }
+      await page.waitForTimeout(1_500);
     }
 
     const finalState = await waitForPageState(
