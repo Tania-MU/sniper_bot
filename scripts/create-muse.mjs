@@ -1012,8 +1012,9 @@ async function main() {
     });
 
     console.log("Navigating to target site...");
-    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-    await page.waitForTimeout(2_000);
+    await page.goto(targetUrl, { waitUntil: "load", timeout: 60_000 });
+    await page.waitForLoadState("networkidle", { timeout: 12_000 }).catch(() => {});
+    await page.waitForTimeout(1_000);
 
     // Check immediate gates before interacting
     const initialState = await detectPageState(page);
@@ -1055,8 +1056,15 @@ async function main() {
     // Fill any visible Name / Birth Date (22+) fields alongside contact input
     await fillProfileDetailsIfPresent(page, profile);
 
-    // Submit email/phone (never logged)
-    await contactField.fill(contact);
+    // Submit email/phone (never logged), verifying React hydration doesn't clear the input
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await contactField.click();
+      await contactField.fill(contact);
+      await page.waitForTimeout(700);
+      if ((await contactField.inputValue().catch(() => "")) === contact) {
+        break;
+      }
+    }
     const submitBtn = await findFirstVisible(page, SELECTORS.submitContactButton, 3_000);
     if (submitBtn) {
       await submitBtn.click();
