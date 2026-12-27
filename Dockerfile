@@ -7,15 +7,15 @@ ENV NODE_ENV=production \
     HEADLESS=false \
     DEBUG_SCREENSHOT=true
 
-# Install exact npm lockfile + Chromium + Xvfb (enables real headed Chrome inside Docker)
+# Layer 1: Dependencies + Playwright Chromium (cached unless package-lock.json changes)
 COPY package.json package-lock.json ./
-RUN apt-get update -y \
-    && apt-get install -y --no-install-recommends xvfb \
-    && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --omit=dev \
+RUN PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --omit=dev \
     && npx playwright install --with-deps chromium \
+    && apt-get install -y --no-install-recommends xvfb xauth \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# Layer 2: App source (rebuilds in <2s when only JS files change)
 COPY lib ./lib
 COPY scripts ./scripts
 
