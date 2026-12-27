@@ -41,8 +41,11 @@ async function logEgressCountry() {
   }
 }
 
+const CHILD_TIMEOUT_MS = Number(process.env.WORKER_JOB_TIMEOUT_MS) || 420_000; // 7 minutes hard cap
+
 function runSignupChild({ sessionId, chatId }) {
   return new Promise((resolve) => {
+    let timedOut = false;
     const child = spawn(process.execPath, [RUNNER_SCRIPT], {
       stdio: "inherit",
       env: {
@@ -52,8 +55,21 @@ function runSignupChild({ sessionId, chatId }) {
       },
     });
 
+    const killTimer = setTimeout(() => {
+      timedOut = true;
+      console.error("[worker] Signup child exceeded hard timeout; killing process.");
+      child.kill("SIGKILL");
+    }, CHILD_TIMEOUT_MS);
+
     child.on("close", async (code) => {
-      if (code !== 0) {
+      clearTimeout(killTimer);
+      if (timedOut) {
+        await deleteSessionIfMatches(chatId, sessionId).catch(() => {});
+        await sendTelegramMessage(
+          chatId,
+          "⏱️ Timeout (worker): Signup runner exceeded 7 minutes and was terminated. Session cleared."
+        ).catch(() => {});
+      } else if (code !== 0) {
         console.error(`[worker] Child exited with code ${code}`);
         await deleteSessionIfMatches(chatId, sessionId).catch(() => {});
         await sendTelegramMessage(
@@ -65,6 +81,7 @@ function runSignupChild({ sessionId, chatId }) {
     });
 
     child.on("error", async (err) => {
+      clearTimeout(killTimer);
       console.error("[worker] Failed to spawn runner:", err.message);
       await deleteSessionIfMatches(chatId, sessionId).catch(() => {});
       await sendTelegramMessage(

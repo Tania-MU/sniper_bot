@@ -22,7 +22,6 @@ import {
 import { sendTelegramMessage, sendTelegramPhoto } from "../lib/telegram.mjs";
 
 const DEFAULT_SIGNUP_URL = "https://muse.ai";
-const REFERRAL_JOIN_URL = "https://muse.ai/join";
 const POLL_INTERVAL_MS = 3_000;
 const OTP_TIMEOUT_MS = 180_000; // 3 minutes
 const RUNNING_SESSION_TTL_SECONDS = 480; // 8 minutes (matches workflow timeout)
@@ -938,8 +937,7 @@ async function main() {
 
   const contact = String(session.contact);
   const referralCode = session.referralCode ? String(session.referralCode).trim().toUpperCase() : null;
-  const targetUrl =
-    process.env.MUSE_SIGNUP_URL || (referralCode ? REFERRAL_JOIN_URL : DEFAULT_SIGNUP_URL);
+  const targetUrl = process.env.MUSE_SIGNUP_URL || DEFAULT_SIGNUP_URL;
   const profile = generateRandomProfile();
   const redactList = [contact, process.env.PROXY_URL || ""];
   const proxy = parseProxyUrl(process.env.PROXY_URL);
@@ -978,8 +976,13 @@ async function main() {
       locale: "en-US",
       timezoneId: "America/New_York",
       viewport: { width: 1280, height: 800 },
-      userAgent:
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      // Only override UA in headless mode; headed Chromium already sends a consistent real Chrome UA + Sec-CH-UA.
+      ...(headless
+        ? {
+            userAgent:
+              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          }
+        : {}),
     });
     const page = await context.newPage();
     activePage = page;
@@ -1091,9 +1094,13 @@ async function main() {
         finalMessage = `❌ Failed (profile step): ${clickRes.reason} at ${await safePageLocation(page)}.`;
         return;
       }
-      const settle = await waitForProfileFormToSettle(page);
+      const settle = await waitForProfileFormToSettle(page, 35_000);
       if (settle === "still_enabled") {
         const detail = await extractErrorDetail(page, redactList);
+        if (recentApiErrors.length > 0) {
+          console.log("Recent API errors (sanitized):", recentApiErrors.join(" || "));
+        }
+        shouldSendScreenshot = true;
         finalMessage = `❌ Failed (profile step): Meta rejected the name/birthday form${detail ? ` — "${detail}"` : ""}.`;
         return;
       }
