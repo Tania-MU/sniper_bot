@@ -335,12 +335,13 @@ async function handlePlainText(chatId, userId, text) {
       return;
     }
 
+    const runnerLabel = runnerMode === "queue" ? "US VPS worker" : "GitHub Actions runner";
     const refNote = parsed.referralCode
       ? `\n🎁 Referral code (${parsed.referralCode}) saved — will attempt to redeem in Settings after signup.`
       : "";
     await sendTelegramMessage(
       chatId,
-      `Signup is starting on our US runner. I'll message you here if a verification code (OTP) is required.${refNote}`
+      `Signup is starting on ${runnerLabel}. I'll message you here if a verification code (OTP) is required.${refNote}`
     );
     return;
   }
