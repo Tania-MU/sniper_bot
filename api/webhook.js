@@ -305,7 +305,7 @@ async function handlePlainText(chatId, userId, text) {
     };
     await setSession(chatId, updatedSession, SESSION_TTL_SECONDS);
 
-    const runnerMode = (process.env.RUNNER_MODE || "github").trim().toLowerCase();
+    const runnerMode = (process.env.RUNNER_MODE || "queue").trim().toLowerCase();
 
     try {
       if (runnerMode === "queue") {
