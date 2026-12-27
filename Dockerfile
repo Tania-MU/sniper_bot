@@ -23,4 +23,4 @@ COPY scripts ./scripts
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "const fs=require('fs'); const age=Date.now()-fs.statSync('/tmp/worker-heartbeat').mtimeMs; process.exit(age < 120000 ? 0 : 1);"
 
-CMD ["xvfb-run", "--auto-servernum", "--server-args=-screen 0 1280x800x24", "node", "scripts/worker.mjs"]
+CMD ["sh", "-c", "Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & export DISPLAY=:99; exec node scripts/worker.mjs"]
