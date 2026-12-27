@@ -19,7 +19,7 @@ import {
   getSession,
   setSession,
 } from "../lib/redis.mjs";
-import { sendTelegramMessage } from "../lib/telegram.mjs";
+import { sendTelegramMessage, sendTelegramPhoto } from "../lib/telegram.mjs";
 
 const DEFAULT_SIGNUP_URL = "https://muse.ai";
 const REFERRAL_JOIN_URL = "https://muse.ai/join";
@@ -914,10 +914,17 @@ async function main() {
   const profile = generateRandomProfile();
   const redactList = [contact, process.env.PROXY_URL || ""];
   const proxy = parseProxyUrl(process.env.PROXY_URL);
-  console.log(`Proxy configured: ${proxy ? "yes" : "no"} | Referral code provided: ${referralCode ? "yes" : "no"}`);
+  const headless = process.env.HEADLESS !== "false";
+  const debugScreenshots = process.env.DEBUG_SCREENSHOT !== "false";
+  console.log(
+    `Proxy configured: ${proxy ? "yes" : "no"} | Referral code provided: ${referralCode ? "yes" : "no"} | Headless: ${headless}`
+  );
 
   let browser;
+  let activePage = null;
   let finalMessage = null;
+  let shouldSendScreenshot = false;
+  const recentApiErrors = [];
 
   try {
     await setSession(
@@ -927,12 +934,13 @@ async function main() {
     );
 
     browser = await chromium.launch({
-      headless: true,
-      // Container-safe Chromium flags (required for Docker / Altare Debian container / small VPS)
+      headless,
+      // Container-safe Chromium flags (required for Docker / Coolify / small VPS)
       args: [
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
+        "--disable-blink-features=AutomationControlled",
       ],
       ...(proxy ? { proxy } : {}),
     });
@@ -941,8 +949,35 @@ async function main() {
       locale: "en-US",
       timezoneId: "America/New_York",
       viewport: { width: 1280, height: 800 },
+      userAgent:
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     });
     const page = await context.newPage();
+    activePage = page;
+
+    // Capture non-PII API error statuses (e.g. Meta GraphQL / auth errors behind "Something went wrong")
+    page.on("response", async (res) => {
+      try {
+        const url = res.url();
+        if (!/muse\.ai|meta\.com|facebook\.com/i.test(url)) return;
+        const status = res.status();
+        const ct = res.headers()["content-type"] || "";
+        if (status >= 400) {
+          const pathOnly = new URL(url).pathname;
+          recentApiErrors.push(`HTTP ${status} ${pathOnly}`);
+        } else if (ct.includes("json") && /graphql|api|auth|account|register|signup/i.test(url)) {
+          const text = await res.text().catch(() => "");
+          if (/"errors"\s*:|"error"\s*:|"error_msg"|"error_summary"/i.test(text)) {
+            const pathOnly = new URL(url).pathname;
+            const snippet = sanitizeReason(text, redactList).slice(0, 140);
+            recentApiErrors.push(`${pathOnly}: ${snippet}`);
+          }
+        }
+        if (recentApiErrors.length > 6) recentApiErrors.shift();
+      } catch {
+        // ignore response inspection errors
+      }
+    });
 
     console.log("Navigating to target site...");
     await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
@@ -1162,6 +1197,10 @@ async function main() {
       const settle = await waitForProfileFormToSettle(page, 35_000);
       if (settle === "still_enabled") {
         const detail = await extractErrorDetail(page, redactList);
+        if (recentApiErrors.length > 0) {
+          console.log("Recent API errors (sanitized):", recentApiErrors.join(" || "));
+        }
+        shouldSendScreenshot = true;
         finalMessage = `❌ Failed (onboarding step ${step}): Meta rejected the name/birthday form${detail ? ` — "${detail}"` : ""}.`;
         return;
       }
@@ -1186,6 +1225,12 @@ async function main() {
       25_000
     );
 
+    if (finalState !== "success") {
+      shouldSendScreenshot = true;
+      if (recentApiErrors.length > 0) {
+        console.log("Recent API errors (sanitized):", recentApiErrors.join(" || "));
+      }
+    }
     const referralNote =
       finalState === "success" && referralCode
         ? await redeemReferralCodeInSettings(page, referralCode)
@@ -1199,8 +1244,21 @@ async function main() {
   } catch (err) {
     const safeErr = sanitizeReason(err instanceof Error ? err.message : String(err), redactList);
     console.error("Runner error:", safeErr);
+    if (recentApiErrors.length > 0) {
+      console.log("Recent API errors (sanitized):", recentApiErrors.join(" || "));
+    }
+    shouldSendScreenshot = true;
     finalMessage = `❌ Failed (runner error): ${safeErr}`;
   } finally {
+    if (shouldSendScreenshot && debugScreenshots && activePage) {
+      try {
+        const png = await activePage.screenshot({ fullPage: false, timeout: 5_000 });
+        const apiHint = recentApiErrors.length > 0 ? `\nAPI: ${recentApiErrors.at(-1)}` : "";
+        await sendTelegramPhoto(chatId, png, `Debug screenshot${apiHint}`);
+      } catch (err) {
+        console.error("Debug screenshot error:", err instanceof Error ? err.message : "unknown");
+      }
+    }
     if (browser) {
       await browser.close().catch(() => {});
     }
