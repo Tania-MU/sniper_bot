@@ -4,6 +4,7 @@ import {
   SESSION_TTL_SECONDS,
   acquireCooldown,
   deleteSession,
+  enqueueSignupJob,
   formatRemainingTime,
   getCooldownTtl,
   getSession,
@@ -15,6 +16,7 @@ import { sendTelegramMessage } from "../lib/telegram.mjs";
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PHONE_REGEX = /^\+?[0-9][0-9\s\-().]{6,18}[0-9]$/;
 const OTP_REGEX = /^[A-Za-z0-9]{4,10}$/;
+const REFERRAL_CODE_REGEX = /^[A-Za-z0-9]{4,12}$/;
 
 /**
  * Cooldown duration in seconds.
@@ -62,6 +64,69 @@ export function validateContact(input) {
     }
   }
   return { valid: false, type: null, value: null };
+}
+
+/**
+ * Parses contact (email or phone) plus an optional Muse AI referral code from a single message.
+ * Supported formats:
+ *   - "user@example.com"
+ *   - "user@example.com HBG0AB" / "user@example.com, HBG0AB"
+ *   - "+1 (555) 123-4567 HBG0AB"
+ *   - Pasted Muse share text containing an email/phone and "Code: HBG0AB"
+ */
+export function parseContactAndReferral(rawInput) {
+  const text = String(rawInput || "").trim();
+  if (!text) {
+    return { valid: false, type: null, value: null, referralCode: null, referralError: false };
+  }
+
+  // 1. Direct whole-string contact (no referral code)
+  const whole = validateContact(text);
+  if (whole.valid) {
+    return { ...whole, referralCode: null, referralError: false };
+  }
+
+  // 2. Check for explicit "Code: XXXXXX" pattern (e.g. pasted Muse referral share message)
+  const codeLabelMatch = text.match(/\bCode:\s*([A-Za-z0-9]{4,12})\b/i);
+  if (codeLabelMatch) {
+    const extractedCode = codeLabelMatch[1].toUpperCase();
+    const withoutShare = text
+      .replace(/Check out Muse[\s\S]*$/i, "")
+      .replace(/\bCode:\s*[A-Za-z0-9]{4,12}\b/i, "")
+      .replace(/https?:\/\/\S+/gi, "")
+      .replace(/[,|]+/g, " ")
+      .trim();
+    const contactRes = validateContact(withoutShare);
+    if (contactRes.valid) {
+      return { ...contactRes, referralCode: extractedCode, referralError: false };
+    }
+  }
+
+  // 3. Check trailing token as referral code: "<email or phone> <CODE>"
+  const trailingMatch = text.match(/^(.+?)[\s,|]+(\S+)$/);
+  if (trailingMatch) {
+    const candidateContact = trailingMatch[1].trim();
+    const candidateCode = trailingMatch[2].trim();
+    const contactRes = validateContact(candidateContact);
+    if (contactRes.valid) {
+      if (REFERRAL_CODE_REGEX.test(candidateCode)) {
+        return {
+          ...contactRes,
+          referralCode: candidateCode.toUpperCase(),
+          referralError: false,
+        };
+      }
+      return {
+        valid: false,
+        type: null,
+        value: null,
+        referralCode: null,
+        referralError: true,
+      };
+    }
+  }
+
+  return { valid: false, type: null, value: null, referralCode: null, referralError: false };
 }
 
 /**
@@ -125,13 +190,12 @@ async function handleStart(chatId) {
     "",
     "How it works:",
     "1. Send /create to start a new signup session.",
-    "2. Reply with your email address or phone number.",
-    "3. Our US runner starts signup (~30–60s).",
+    "2. Reply with your email/phone — optionally add a referral code separated by a space (e.g. name@example.com HBG0AB).",
+    "3. Our US runner starts signup (~15–60s).",
     "4. If Muse AI asks for a verification code (OTP), reply with the code here.",
     "",
     "Rules & Availability:",
     "• Service status: Online (US runner).",
-    "• Rate limit: 1 account creation attempt every 5 minutes per user.",
     "• Privacy: Your email/phone and OTP are stored temporarily in encrypted Redis with short TTLs and deleted immediately after use.",
     "• Use /cancel at any time to clear your active session.",
   ].join("\n");
@@ -174,7 +238,13 @@ async function handleCreate(chatId, userId) {
   await setSession(chatId, session, SESSION_TTL_SECONDS);
   await sendTelegramMessage(
     chatId,
-    "Please reply with the email address or phone number (e.g. name@example.com or +15551234567) you want to use for Muse AI.\n\nSend /cancel to abort."
+    [
+      "Please reply with your email address or phone number.",
+      "• Without referral: name@example.com",
+      "• With referral code: name@example.com HBG0AB",
+      "",
+      "Send /cancel to abort.",
+    ].join("\n")
   );
 }
 
@@ -201,12 +271,12 @@ async function handlePlainText(chatId, userId, text) {
   }
 
   if (session.status === "awaiting_email") {
-    const validated = validateContact(text);
-    if (!validated.valid) {
-      await sendTelegramMessage(
-        chatId,
-        "That doesn't look like a valid email address or phone number. Please try again (e.g. name@example.com or +15551234567), or send /cancel."
-      );
+    const parsed = parseContactAndReferral(text);
+    if (!parsed.valid) {
+      const hint = parsed.referralError
+        ? "The referral code format looks invalid (expected 4–12 letters/numbers, e.g. name@example.com HBG0AB). Please try again or send /cancel."
+        : "That doesn't look like a valid email or phone number. Send e.g. name@example.com (or name@example.com HBG0AB with a referral code), or /cancel.";
+      await sendTelegramMessage(chatId, hint);
       return;
     }
 
@@ -228,20 +298,31 @@ async function handlePlainText(chatId, userId, text) {
     const updatedSession = {
       ...session,
       status: "queued",
-      contact: validated.value,
-      contactType: validated.type,
+      contact: parsed.value,
+      contactType: parsed.type,
+      ...(parsed.referralCode ? { referralCode: parsed.referralCode } : {}),
       updatedAt: Date.now(),
     };
     await setSession(chatId, updatedSession, SESSION_TTL_SECONDS);
 
+    const runnerMode = (process.env.RUNNER_MODE || "github").trim().toLowerCase();
+
     try {
-      await triggerGithubWorkflow({
-        sessionId: session.sessionId,
-        chatId,
-      });
+      if (runnerMode === "queue") {
+        await enqueueSignupJob({
+          sessionId: session.sessionId,
+          chatId: String(chatId),
+          queuedAt: Date.now(),
+        });
+      } else {
+        await triggerGithubWorkflow({
+          sessionId: session.sessionId,
+          chatId,
+        });
+      }
     } catch (err) {
-      // Roll back session (and cooldown if enabled) if dispatch failed before any workflow started.
-      console.error("GitHub dispatch error:", err instanceof Error ? err.message : "unknown");
+      // Roll back session (and cooldown if enabled) if dispatch/enqueue failed before any runner started.
+      console.error("Runner dispatch error:", err instanceof Error ? err.message : "unknown");
       const rollbacks = [deleteSession(chatId)];
       if (cooldownSeconds > 0) {
         rollbacks.push(releaseCooldown(userId));
@@ -254,9 +335,12 @@ async function handlePlainText(chatId, userId, text) {
       return;
     }
 
+    const refNote = parsed.referralCode
+      ? `\n🎁 Referral code (${parsed.referralCode}) saved — will attempt to redeem in Settings after signup.`
+      : "";
     await sendTelegramMessage(
       chatId,
-      "Signup is starting on our US runner (~30–60s). I'll message you here if a verification code (OTP) is required."
+      `Signup is starting on our US runner. I'll message you here if a verification code (OTP) is required.${refNote}`
     );
     return;
   }

@@ -8,9 +8,10 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "check": "node --check api/webhook.js && node --check lib/redis.mjs && node --check lib/telegram.mjs && node --check scripts/create-muse.mjs",
+    "check": "node --check api/webhook.js && node --check lib/redis.mjs && node --check lib/telegram.mjs && node --check scripts/create-muse.mjs && node --check scripts/worker.mjs",
     "test": "node --test tests/*.test.mjs",
-    "muse:run": "node scripts/create-muse.mjs"
+    "muse:run": "node scripts/create-muse.mjs",
+    "worker": "node scripts/worker.mjs"
   },
   "dependencies": {
     "playwright": "^1.50.0"

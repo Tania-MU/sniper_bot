@@ -21,7 +21,8 @@ import {
 } from "../lib/redis.mjs";
 import { sendTelegramMessage } from "../lib/telegram.mjs";
 
-const TARGET_URL = process.env.MUSE_SIGNUP_URL || "https://muse.ai";
+const DEFAULT_SIGNUP_URL = "https://muse.ai";
+const REFERRAL_JOIN_URL = "https://muse.ai/join";
 const POLL_INTERVAL_MS = 3_000;
 const OTP_TIMEOUT_MS = 180_000; // 3 minutes
 const RUNNING_SESSION_TTL_SECONDS = 480; // 8 minutes (matches workflow timeout)
@@ -189,6 +190,39 @@ const SELECTORS = {
   errorIndicators: [
     "text=/invalid code|incorrect code|code expired|wrong code/i",
     "text=/too many attempts|try again later|something went wrong/i",
+  ],
+  // Post-signup Settings & referral redemption selectors
+  settingsTriggers: [
+    'button[data-pel-click="onboarding_settings_click"]',
+    'button[aria-label*="Settings" i]',
+    'button:has-text("Settings")',
+    'a[href*="settings" i]',
+  ],
+  referralSectionTriggers: [
+    'button:has-text("Redeem")',
+    'button:has-text("Referral")',
+    'button:has-text("Invite code")',
+    '[role="menuitem"]:has-text("Redeem")',
+    '[role="menuitem"]:has-text("Referral")',
+    '[role="tab"]:has-text("Referral")',
+    '[role="tab"]:has-text("Redeem")',
+    "text=/redeem.*code|referral code/i",
+  ],
+  referralCodeInputs: [
+    'input[placeholder*="referral" i]',
+    'input[placeholder*="redeem" i]',
+    'input[placeholder*="invite" i]',
+    'input[placeholder*="code" i]',
+    'input[aria-label*="referral" i]',
+    'input[aria-label*="code" i]',
+    'input[name*="referral" i]',
+    'input[name*="code" i]',
+  ],
+  referralSubmitButtons: [
+    'button:has-text("Redeem")',
+    'button:has-text("Apply")',
+    'button:has-text("Claim")',
+    'button[type="submit"]',
   ],
 };
 
@@ -777,10 +811,63 @@ async function pollForOtp(chatId, sessionId) {
   return { status: "timeout", otp: null };
 }
 
-function formatOutcomeMessage(state, { detail, location, phase }) {
+/**
+ * Attempts to redeem a Muse referral code inside Settings ("Redeem my code in Settings within 48 hours").
+ * Never throws — returns a status note to append to the success Telegram message.
+ */
+async function redeemReferralCodeInSettings(page, referralCode) {
+  if (!referralCode) {
+    return "";
+  }
+  try {
+    await closeOpenPopovers(page);
+    const settingsBtn = await findFirstVisible(page, SELECTORS.settingsTriggers, 4_000);
+    if (!settingsBtn) {
+      return `\nℹ️ Referral code ${referralCode}: Settings button was not visible yet—redeem it manually in Settings within 48h.`;
+    }
+    await settingsBtn.click({ timeout: 4_000 });
+    await page.waitForTimeout(1_500);
+
+    let codeInput = await findFirstVisible(page, SELECTORS.referralCodeInputs, 1_500);
+    if (!codeInput) {
+      const sectionBtn = await findFirstVisible(page, SELECTORS.referralSectionTriggers, 2_500);
+      if (sectionBtn) {
+        await sectionBtn.click({ timeout: 3_000 }).catch(() => {});
+        await page.waitForTimeout(1_200);
+      }
+      codeInput = await findFirstVisible(page, SELECTORS.referralCodeInputs, 2_500);
+    }
+
+    if (!codeInput) {
+      return `\nℹ️ Referral code ${referralCode}: Could not locate the code box inside Settings—redeem it manually in Settings within 48h.`;
+    }
+
+    await codeInput.click({ timeout: 3_000 });
+    await codeInput.fill(referralCode, { timeout: 3_000 });
+    await page.waitForTimeout(400);
+
+    const redeemBtn = await findFirstVisible(page, SELECTORS.referralSubmitButtons, 2_500);
+    if (redeemBtn && (await redeemBtn.isEnabled().catch(() => false))) {
+      await redeemBtn.click({ timeout: 4_000 });
+    } else {
+      await codeInput.press("Enter");
+    }
+    await page.waitForTimeout(2_000);
+
+    const errDetail = await extractErrorDetail(page, []);
+    if (errDetail) {
+      return `\n⚠️ Referral code ${referralCode} attempted in Settings, but Muse returned: "${errDetail}".`;
+    }
+    return `\n🎁 Referral code ${referralCode} submitted in Settings!`;
+  } catch {
+    return `\nℹ️ Referral code ${referralCode}: Auto-redeem skipped due to UI change—redeem manually in Settings within 48h.`;
+  }
+}
+
+function formatOutcomeMessage(state, { detail, location, phase, referralNote = "" }) {
   switch (state) {
     case "success":
-      return "✅ Account Created: Your Muse AI account signup succeeded!";
+      return `✅ Account Created: Your Muse AI account signup succeeded!${referralNote}`;
     case "waitlist":
       return "⏳ Waitlist: Muse AI placed this signup on the waitlist. Check your email/SMS for waitlist confirmation.";
     case "age_verification":
@@ -821,10 +908,13 @@ async function main() {
   }
 
   const contact = String(session.contact);
+  const referralCode = session.referralCode ? String(session.referralCode).trim().toUpperCase() : null;
+  const targetUrl =
+    process.env.MUSE_SIGNUP_URL || (referralCode ? REFERRAL_JOIN_URL : DEFAULT_SIGNUP_URL);
   const profile = generateRandomProfile();
   const redactList = [contact, process.env.PROXY_URL || ""];
   const proxy = parseProxyUrl(process.env.PROXY_URL);
-  console.log(`Proxy configured: ${proxy ? "yes" : "no"}`);
+  console.log(`Proxy configured: ${proxy ? "yes" : "no"} | Referral code provided: ${referralCode ? "yes" : "no"}`);
 
   let browser;
   let finalMessage = null;
@@ -838,6 +928,12 @@ async function main() {
 
     browser = await chromium.launch({
       headless: true,
+      // Container-safe Chromium flags (required for Docker / Altare Debian container / small VPS)
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+      ],
       ...(proxy ? { proxy } : {}),
     });
 
@@ -849,7 +945,7 @@ async function main() {
     const page = await context.newPage();
 
     console.log("Navigating to target site...");
-    await page.goto(TARGET_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
     await page.waitForTimeout(2_000);
 
     // Check immediate gates before interacting
@@ -955,10 +1051,15 @@ async function main() {
     }
 
     if (postSubmitState !== "otp_required") {
+      const referralNote =
+        postSubmitState === "success" && referralCode
+          ? await redeemReferralCodeInSettings(page, referralCode)
+          : "";
       finalMessage = formatOutcomeMessage(postSubmitState, {
         detail: await extractErrorDetail(page, redactList),
         location: await safePageLocation(page),
         phase: "after contact submit",
+        referralNote,
       });
       return;
     }
@@ -1085,10 +1186,15 @@ async function main() {
       25_000
     );
 
+    const referralNote =
+      finalState === "success" && referralCode
+        ? await redeemReferralCodeInSettings(page, referralCode)
+        : "";
     finalMessage = formatOutcomeMessage(finalState, {
       detail: await extractErrorDetail(page, redactList),
       location: await safePageLocation(page),
       phase: "after OTP submit",
+      referralNote,
     });
   } catch (err) {
     const safeErr = sanitizeReason(err instanceof Error ? err.message : String(err), redactList);

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import handler, {
+  parseContactAndReferral,
   validateContact,
   validateOtp,
   verifySecretToken,
@@ -24,8 +25,9 @@ function createMockRes() {
   return res;
 }
 
-function createHarness({ githubShouldFail = false, cooldownSeconds = "300" } = {}) {
+function createHarness({ githubShouldFail = false, cooldownSeconds = "300", runnerMode = "github" } = {}) {
   const store = new Map(); // key -> { value, ttl }
+  const lists = new Map(); // key -> string[]
   const telegramMessages = [];
   const githubDispatches = [];
 
@@ -36,6 +38,7 @@ function createHarness({ githubShouldFail = false, cooldownSeconds = "300" } = {
   process.env.GITHUB_TOKEN = "mock-gh-token";
   process.env.GITHUB_OWNER = "acme";
   process.env.GITHUB_REPO = "muse-bot";
+  process.env.RUNNER_MODE = runnerMode;
   if (cooldownSeconds === null) {
     delete process.env.COOLDOWN_SECONDS;
   } else {
@@ -79,6 +82,18 @@ function createHarness({ githubShouldFail = false, cooldownSeconds = "300" } = {
           status: 200,
         });
       }
+      if (cmd === "LPUSH") {
+        const arr = lists.get(key) || [];
+        arr.unshift(rest[0]);
+        lists.set(key, arr);
+        return new Response(JSON.stringify({ result: arr.length }), { status: 200 });
+      }
+      if (cmd === "RPOP") {
+        const arr = lists.get(key) || [];
+        const item = arr.length > 0 ? arr.pop() : null;
+        lists.set(key, arr);
+        return new Response(JSON.stringify({ result: item }), { status: 200 });
+      }
       throw new Error(`Unsupported mock Redis command: ${cmd}`);
     }
 
@@ -106,9 +121,11 @@ function createHarness({ githubShouldFail = false, cooldownSeconds = "300" } = {
 
   return {
     store,
+    lists,
     telegramMessages,
     githubDispatches,
     restore() {
+      delete process.env.RUNNER_MODE;
       globalThis.fetch = originalFetch;
     },
   };
@@ -293,6 +310,66 @@ test("cooldown is disabled by default when COOLDOWN_SECONDS is unset", async () 
     await handler(makeWebhookReq({ text: "/cancel" }), createMockRes());
     await handler(makeWebhookReq({ text: "/create" }), createMockRes());
     assert.equal(JSON.parse(h.store.get("session:1001").value).status, "awaiting_email");
+  } finally {
+    h.restore();
+  }
+});
+
+test("parseContactAndReferral handles bare contact, inline code, and Muse share message", () => {
+  assert.deepEqual(parseContactAndReferral("user@example.com"), {
+    valid: true,
+    type: "email",
+    value: "user@example.com",
+    referralCode: null,
+    referralError: false,
+  });
+
+  assert.deepEqual(parseContactAndReferral("user@example.com hbg0ab"), {
+    valid: true,
+    type: "email",
+    value: "user@example.com",
+    referralCode: "HBG0AB",
+    referralError: false,
+  });
+
+  assert.deepEqual(parseContactAndReferral("+1 (555) 123-4567 HBG0AB"), {
+    valid: true,
+    type: "phone",
+    value: "+15551234567",
+    referralCode: "HBG0AB",
+    referralError: false,
+  });
+
+  const shareText = `user@example.com Check out Muse, your personal AI agent. Redeem my code in Settings within 48 hours of joining and we'll both get 1 billion Muse tokens.\n\nCode: HBG0AB\nhttps://muse.ai/join`;
+  assert.deepEqual(parseContactAndReferral(shareText), {
+    valid: true,
+    type: "email",
+    value: "user@example.com",
+    referralCode: "HBG0AB",
+    referralError: false,
+  });
+
+  assert.equal(parseContactAndReferral("user@example.com $$$").valid, false);
+  assert.equal(parseContactAndReferral("user@example.com $$$").referralError, true);
+});
+
+test("RUNNER_MODE=queue enqueues job to Redis queue:muse with referral code in session", async () => {
+  const h = createHarness({ cooldownSeconds: null, runnerMode: "queue" });
+  try {
+    await handler(makeWebhookReq({ text: "/create" }), createMockRes());
+    await handler(makeWebhookReq({ text: "alice@example.com HBG0AB" }), createMockRes());
+
+    assert.equal(h.githubDispatches.length, 0);
+    const queuedItems = h.lists.get("queue:muse") || [];
+    assert.equal(queuedItems.length, 1);
+
+    const job = JSON.parse(queuedItems[0]);
+    assert.equal(job.chatId, "1001");
+    assert.equal(JSON.stringify(job).includes("alice@example.com"), false);
+
+    const session = JSON.parse(h.store.get("session:1001").value);
+    assert.equal(session.referralCode, "HBG0AB");
+    assert.match(h.telegramMessages.at(-1).text, /Referral code \(HBG0AB\) saved/);
   } finally {
     h.restore();
   }
