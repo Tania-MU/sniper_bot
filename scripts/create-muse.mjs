@@ -178,11 +178,14 @@ const SELECTORS = {
   ],
   // Account creation succeeded (checked AFTER region_blocked & waitlist in detectPageState)
   successIndicators: [
+    'button[data-pel-click="settings_menu_open_click"]',
+    'a[data-pel-click="chat_tab_click"]',
+    'button[data-pel-click="invite_friends_open_click"]',
+    'button[data-pel-click="onboarding_settings_click"]',
     "text=/welcome to muse/i",
     "text=/account created/i",
     "text=/meet your muse/i",
     "text=/start chatting/i",
-    'button[data-pel-click="onboarding_settings_click"]',
     "textarea",
     '[data-testid="dashboard"]',
   ],
@@ -191,38 +194,30 @@ const SELECTORS = {
     "text=/invalid code|incorrect code|code expired|wrong code/i",
     "text=/too many attempts|try again later|something went wrong/i",
   ],
-  // Post-signup Settings & referral redemption selectors
-  settingsTriggers: [
+  // Post-signup Settings & referral redemption selectors (live-verified on muse.ai)
+  settingsMenuOpen: [
+    'button[data-pel-click="settings_menu_open_click"]',
+    'button[aria-label="Settings"]',
     'button[data-pel-click="onboarding_settings_click"]',
-    'button[aria-label*="Settings" i]',
-    'button:has-text("Settings")',
-    'a[href*="settings" i]',
   ],
-  referralSectionTriggers: [
-    'button:has-text("Redeem")',
-    'button:has-text("Referral")',
-    'button:has-text("Invite code")',
-    '[role="menuitem"]:has-text("Redeem")',
-    '[role="menuitem"]:has-text("Referral")',
-    '[role="tab"]:has-text("Referral")',
-    '[role="tab"]:has-text("Redeem")',
-    "text=/redeem.*code|referral code/i",
+  settingsNavItem: [
+    '[role="menuitem"][data-pel-click="settings_nav_click"]',
+    '[role="menuitem"]:has-text("Settings")',
+  ],
+  redeemInviteRow: [
+    '[role="dialog"] [role="button"]:has-text("Redeem invite code")',
+    '[data-slot="list-cell"][role="button"]:has-text("Redeem invite code")',
   ],
   referralCodeInputs: [
-    'input[placeholder*="referral" i]',
-    'input[placeholder*="redeem" i]',
+    'input[aria-label="Invite code"]',
     'input[placeholder*="invite" i]',
+    'input[placeholder*="referral" i]',
     'input[placeholder*="code" i]',
-    'input[aria-label*="referral" i]',
-    'input[aria-label*="code" i]',
-    'input[name*="referral" i]',
-    'input[name*="code" i]',
   ],
   referralSubmitButtons: [
+    'button[data-pel-click="invite_redeem_submit_click"]',
+    '[role="dialog"] button:has-text("Confirm")',
     'button:has-text("Redeem")',
-    'button:has-text("Apply")',
-    'button:has-text("Claim")',
-    'button[type="submit"]',
   ],
 };
 
@@ -812,7 +807,12 @@ async function pollForOtp(chatId, sessionId) {
 }
 
 /**
- * Attempts to redeem a Muse referral code inside Settings ("Redeem my code in Settings within 48 hours").
+ * Redeems a Muse referral code using the exact live-verified Settings flow:
+ * 1. Click Settings icon (button[data-pel-click="settings_menu_open_click"])
+ * 2. Click Settings menuitem ([role="menuitem"][data-pel-click="settings_nav_click"])
+ * 3. Wait for "Redeem invite code" row ([role="dialog"] [role="button"]:has-text("Redeem invite code")) & click
+ * 4. Type code into input[aria-label="Invite code"] & click button[data-pel-click="invite_redeem_submit_click"]
+ * 5. Wait for "Congratulations! Your code redemption was successful."
  * Never throws — returns a status note to append to the success Telegram message.
  */
 async function redeemReferralCodeInSettings(page, referralCode) {
@@ -821,46 +821,75 @@ async function redeemReferralCodeInSettings(page, referralCode) {
   }
   try {
     await closeOpenPopovers(page);
-    const settingsBtn = await findFirstVisible(page, SELECTORS.settingsTriggers, 4_000);
+
+    // Step 1: Open Settings menu
+    const settingsBtn = await findFirstVisible(page, SELECTORS.settingsMenuOpen, 6_000);
     if (!settingsBtn) {
-      return `\nℹ️ Referral code ${referralCode}: Settings button was not visible yet—redeem it manually in Settings within 48h.`;
+      return `\nℹ️ Referral code ${referralCode}: Settings button not visible yet—redeem manually in Settings within 48h.`;
     }
     await settingsBtn.click({ timeout: 4_000 });
-    await page.waitForTimeout(1_500);
+    await page.waitForTimeout(500);
 
-    let codeInput = await findFirstVisible(page, SELECTORS.referralCodeInputs, 1_500);
-    if (!codeInput) {
-      const sectionBtn = await findFirstVisible(page, SELECTORS.referralSectionTriggers, 2_500);
-      if (sectionBtn) {
-        await sectionBtn.click({ timeout: 3_000 }).catch(() => {});
-        await page.waitForTimeout(1_200);
-      }
-      codeInput = await findFirstVisible(page, SELECTORS.referralCodeInputs, 2_500);
+    // Step 2: Click "Settings" menuitem inside the dropdown (if menu opened)
+    const settingsMenuItem = await findFirstVisible(page, SELECTORS.settingsNavItem, 3_000);
+    if (settingsMenuItem) {
+      await settingsMenuItem.click({ timeout: 4_000 });
     }
 
-    if (!codeInput) {
-      return `\nℹ️ Referral code ${referralCode}: Could not locate the code box inside Settings—redeem it manually in Settings within 48h.`;
+    // Step 3: Wait for "Loading invite redemption" to resolve into "Redeem invite code" row
+    const redeemRow = await findFirstVisible(page, SELECTORS.redeemInviteRow, 10_000);
+    if (!redeemRow) {
+      return `\nℹ️ Referral code ${referralCode}: "Redeem invite code" option was not shown in Settings (may already be redeemed or outside 48h).`;
     }
+    await redeemRow.click({ timeout: 4_000 });
 
+    // Step 4: Fill Invite code inside "Redeem a code" dialog and click Confirm
+    const codeInput = await findFirstVisible(page, SELECTORS.referralCodeInputs, 5_000);
+    if (!codeInput) {
+      return `\nℹ️ Referral code ${referralCode}: Invite code input did not appear—redeem manually in Settings within 48h.`;
+    }
     await codeInput.click({ timeout: 3_000 });
-    await codeInput.fill(referralCode, { timeout: 3_000 });
+    await codeInput.fill("");
+    await codeInput.pressSequentially(referralCode, { delay: 60 });
     await page.waitForTimeout(400);
 
-    const redeemBtn = await findFirstVisible(page, SELECTORS.referralSubmitButtons, 2_500);
-    if (redeemBtn && (await redeemBtn.isEnabled().catch(() => false))) {
-      await redeemBtn.click({ timeout: 4_000 });
-    } else {
-      await codeInput.press("Enter");
+    const confirmBtn = await findFirstVisible(page, SELECTORS.referralSubmitButtons, 3_000);
+    if (!confirmBtn) {
+      return `\nℹ️ Referral code ${referralCode}: Confirm button not found in Redeem dialog.`;
     }
-    await page.waitForTimeout(2_000);
+    const enableDeadline = Date.now() + 5_000;
+    while (Date.now() < enableDeadline && !(await confirmBtn.isEnabled().catch(() => false))) {
+      await page.waitForTimeout(250);
+    }
+    if (!(await confirmBtn.isEnabled().catch(() => false))) {
+      return `\n⚠️ Referral code ${referralCode}: Confirm button stayed disabled (code format may be invalid).`;
+    }
+    await confirmBtn.click({ timeout: 4_000 });
 
-    const errDetail = await extractErrorDetail(page, []);
-    if (errDetail) {
-      return `\n⚠️ Referral code ${referralCode} attempted in Settings, but Muse returned: "${errDetail}".`;
+    // Step 5: Wait up to 15s for confirmation or error inside the Redeem dialog
+    const confirmDeadline = Date.now() + 15_000;
+    while (Date.now() < confirmDeadline) {
+      const dialogText = await page
+        .evaluate(() => {
+          const ds = Array.from(document.querySelectorAll('[role="dialog"]'));
+          return ds.length ? (ds[ds.length - 1].innerText || "") : "";
+        })
+        .catch(() => "");
+
+      if (/congratulations|redemption was successful|1 billion muse tokens/i.test(dialogText)) {
+        return `\n🎁 Referral code ${referralCode} redeemed! Both accounts got 1 billion Muse tokens.`;
+      }
+      if (/invalid|expired|already redeemed|not eligible|error|something went wrong/i.test(dialogText)) {
+        const cleanErr = sanitizeReason(dialogText, []);
+        return `\n⚠️ Referral code ${referralCode} failed: "${cleanErr}"`;
+      }
+      await page.waitForTimeout(600);
     }
-    return `\n🎁 Referral code ${referralCode} submitted in Settings!`;
-  } catch {
-    return `\nℹ️ Referral code ${referralCode}: Auto-redeem skipped due to UI change—redeem manually in Settings within 48h.`;
+
+    return `\nℹ️ Referral code ${referralCode} submitted in Settings (confirmation text not detected within 15s—check Settings).`;
+  } catch (err) {
+    console.log("Referral redeem error:", err instanceof Error ? err.message : "unknown");
+    return `\nℹ️ Referral code ${referralCode}: Auto-redeem encountered an error—redeem manually in Settings within 48h.`;
   }
 }
 
